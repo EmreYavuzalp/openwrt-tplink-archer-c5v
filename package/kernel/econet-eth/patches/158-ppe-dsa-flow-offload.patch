@@ -1,0 +1,248 @@
+From: Emre Yavuzalp <emreyavuzalp@gmail.com>
+Subject: econet-eth: PPE flow offload through DSA user ports (experimental)
+
+When econet-eth is a DSA conduit the flowtable is bound to the DSA user
+ports (lan1-4, wan). A user port forwards TC_SETUP_FT to its conduit, which
+had no ndo_setup_tc, and the REDIRECT device is the user port rather than
+the GDM netdev, so no offload ever reached the PPE.
+
+- add ndo_setup_tc (TC_SETUP_FT) + NETIF_F_HW_TC on the GDM netdev
+- resolve a DSA user port to its conduit and switch port index
+  (mtk_flow_get_dsa_port equivalent) and encode it in the FOE entry with
+  the mtk netsys-v1 special-tag convention (etype = BIT(port), one VLAN layer)
+- skip the 4-byte in-band MTK tag when parsing the RX 5-tuple
+
+--- a/econet_foe.h	2026-09-25 15:12:36.462991347 +0300
++++ b/econet_foe.h	2026-09-25 15:12:36.486990007 +0300
+@@ -205,6 +205,7 @@
+ 				  __be32 *src_addr, __be16 src_port,
+ 				  __be32 *dest_addr, __be16 dest_port);
+ int en75_foe_entry_set_vlan(struct en75_foe_entry *entry, int vid);
++int en75_foe_entry_set_dsa(struct en75_foe_entry *entry, int port);
+ int en75_foe_entry_set_pppoe(struct en75_foe_entry *entry, int sid);
+ u32 en75_foe_entry_hash(struct en75_foe_entry *entry);
+ 
+--- a/econet_foe.c	2026-09-25 15:12:36.462991347 +0300
++++ b/econet_foe.c	2026-09-25 15:12:36.486990007 +0300
+@@ -254,6 +254,27 @@
+ }
+ 
+ /**
++ * en75_foe_entry_set_dsa() - egress through a DSA (MTK special tag) switch port.
++ *
++ * Same encoding as the mtk netsys-v1 PPE: the special-tag destination port
++ * bitmap goes into the etype slot and one VLAN layer is claimed for the tag.
++ * Call before en75_foe_entry_set_vlan() so a real VLAN tag stacks under it.
++ */
++int en75_foe_entry_set_dsa(struct en75_foe_entry *entry, int port)
++{
++	struct en75_foe_mac_info *l2 = en75_foe_entry_l2(entry);
++
++	l2->etype = BIT(port);
++	if (!(entry->ib1 & EN75_FOE_IB1_BIND_VLAN_LAYER))
++		entry->ib1 |= FIELD_PREP(EN75_FOE_IB1_BIND_VLAN_LAYER, 1);
++	else
++		l2->etype |= BIT(8);
++	entry->ib1 &= ~EN75_FOE_IB1_BIND_VLAN_TAG;
++
++	return 0;
++}
++
++/**
+  * en75_foe_entry_set_pppoe() - mark the rewritten L2 header as PPPoE.
+  *
+  * Adds the PPPoE session id and flags the entry so the engine inserts a PPPoE
+--- a/econet_ppe_offload.c	2026-09-25 15:12:36.462991347 +0300
++++ b/econet_ppe_offload.c	2026-09-25 15:12:36.486990007 +0300
+@@ -35,6 +35,7 @@
+ #include <linux/seq_file.h>
+ #include <linux/skbuff.h>
+ #include <linux/slab.h>
++#include <net/dsa.h>
+ #include <net/flow_offload.h>
+ #include <net/pkt_cls.h>
+ 
+@@ -138,7 +139,8 @@
+ 
+ /* Parse the ingress 5-tuple straight from a received frame (post-VLAN). */
+ static void
+-en75_flow_tuple_from_skb(struct en75_flow_tuple *t, struct sk_buff *skb)
++en75_flow_tuple_from_skb(struct en75_flow_tuple *t, struct sk_buff *skb,
++			 struct net_device *ndev)
+ {
+ 	const u8 *data = skb->data;
+ 	unsigned int l2 = ETH_HLEN;
+@@ -149,6 +151,14 @@
+ 	if (skb->len < ETH_HLEN)
+ 		return;
+ 	proto = ((const struct ethhdr *)data)->h_proto;
++	/* Behind a DSA switch the frame carries a 4-byte in-band tag between
++	 * the MAC addresses and the real ethertype (MTK tag). */
++	if (ndev && netdev_uses_dsa(ndev)) {
++		if (skb->len < ETH_HLEN + 4)
++			return;
++		proto = *(const __be16 *)(data + ETH_HLEN + 2);
++		l2 += 4;
++	}
+ 	while (proto == htons(ETH_P_8021Q) || proto == htons(ETH_P_8021AD)) {
+ 		if (skb->len < l2 + VLAN_HLEN)
+ 			return;
+@@ -312,6 +322,30 @@
+ 					     data->v4.dst_addr, data->dst_port);
+ }
+ 
++/*
++ * A flow whose egress is a DSA user port is offered with that port as the
++ * REDIRECT device. Resolve it to the conduit (our GDM1 netdev) plus the switch
++ * port index used for the special tag, like mtk_flow_get_dsa_port().
++ */
++static int en75_flow_get_dsa_port(struct net_device **dev)
++{
++#if IS_ENABLED(CONFIG_NET_DSA)
++	struct dsa_port *dp = dsa_port_from_netdev(*dev);
++
++	if (IS_ERR(dp))
++		return -ENODEV;
++
++	if (dp->cpu_dp->tag_ops->proto != DSA_TAG_PROTO_MTK)
++		return -ENODEV;
++
++	*dev = dsa_port_to_conduit(dp);
++
++	return dp->index;
++#else
++	return -ENODEV;
++#endif
++}
++
+ static int
+ en75_ppe_offload_replace(struct en75_ppe *ppe, struct flow_cls_offload *f)
+ {
+@@ -325,6 +359,7 @@
+ 	u8 l4proto = 0;
+ 	struct en75_flow_tuple keytuple;
+ 	struct net_device *odev = NULL;
++	int dsa_port = -ENODEV;
+ 	int err = 0;
+ 	int i;
+ 
+@@ -422,6 +457,9 @@
+ 	 * the wired ports and black-hole the flow. This is what broke
+ 	 * Wi-Fi clients' download while wired stayed at line rate.
+ 	 */
++	if (odev)
++		dsa_port = en75_flow_get_dsa_port(&odev);
++
+ 	if (!odev || odev != ppe->ndev) {
+ 		en75_diag[EN75_DIAG_REPL_REJ_ODEV]++;
+ 		return -EOPNOTSUPP;
+@@ -519,6 +557,9 @@
+ 			return err;
+ 	}
+ 
++	if (dsa_port >= 0)
++		en75_foe_entry_set_dsa(&foe, dsa_port);
++
+ 	for (i = 0; i < data.vlan.num; i++)
+ 		en75_foe_entry_set_vlan(&foe, data.vlan.vlans[i].id);
+ 
+@@ -775,7 +816,7 @@
+ 
+ 	en75_diag[EN75_DIAG_RXC_CALL]++;
+ 
+-	en75_flow_tuple_from_skb(&key, skb);
++	en75_flow_tuple_from_skb(&key, skb, ppe->ndev);
+ 	if (!key.l4proto) {
+ 		en75_diag[EN75_DIAG_RXC_NOPARSE]++;
+ 		return;
+--- a/econet_port.c	2026-09-25 15:12:36.462991347 +0300
++++ b/econet_port.c	2026-09-25 15:18:10.584396793 +0300
+@@ -480,6 +480,71 @@
+ 	} while (u64_stats_fetch_retry(&port->stats.syncp, start));
+ }
+ 
++static LIST_HEAD(en75_block_cb_list);
++
++static int en75_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
++				  void *cb_priv)
++{
++	struct en75_gdm_port *port = cb_priv;
++
++	if (type != TC_SETUP_CLSFLOWER || IS_ERR_OR_NULL(port->ppe))
++		return -EOPNOTSUPP;
++
++	return en75_ppe_offload_cmd(port->ppe, type_data);
++}
++
++/* Flow offload delivered directly: a DSA user port forwards its TC_SETUP_FT
++ * to its conduit, i.e. to us. Every user port of a flowtable shares the same
++ * flow block, so the callback is bound once and reference counted (same as
++ * mtk_eth_soc). */
++static int en75_dev_setup_tc(struct net_device *dev, enum tc_setup_type type,
++			     void *type_data)
++{
++	struct en75_gdm_port *port = netdev_priv(dev);
++	struct flow_block_offload *f = type_data;
++	struct flow_block_cb *block_cb;
++
++	if (type != TC_SETUP_FT)
++		return -EOPNOTSUPP;
++
++	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
++		return -EOPNOTSUPP;
++
++	f->driver_block_list = &en75_block_cb_list;
++
++	switch (f->command) {
++	case FLOW_BLOCK_BIND:
++		block_cb = flow_block_cb_lookup(f->block, en75_setup_tc_block_cb,
++						dev);
++		if (block_cb) {
++			flow_block_cb_incref(block_cb);
++			return 0;
++		}
++		block_cb = flow_block_cb_alloc(en75_setup_tc_block_cb, dev, port,
++					       NULL);
++		if (IS_ERR(block_cb))
++			return PTR_ERR(block_cb);
++
++		flow_block_cb_incref(block_cb);
++		flow_block_cb_add(block_cb, f);
++		list_add_tail(&block_cb->driver_list, &en75_block_cb_list);
++		return 0;
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(f->block, en75_setup_tc_block_cb,
++						dev);
++		if (!block_cb)
++			return -ENOENT;
++
++		if (!flow_block_cb_decref(block_cb)) {
++			flow_block_cb_remove(block_cb, f);
++			list_del(&block_cb->driver_list);
++		}
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
+ static const struct net_device_ops en75_netdev_ops = {
+ 	.ndo_init		= en75_dev_init,
+ 	.ndo_open		= en75_dev_open,
+@@ -488,6 +553,7 @@
+ 	.ndo_start_xmit		= en75_dev_xmit,
+ 	.ndo_get_stats64        = en75_dev_get_stats64,
+ 	.ndo_set_mac_address	= en75_dev_set_macaddr,
++	.ndo_setup_tc		= en75_dev_setup_tc,
+ };
+ 
+ static const struct ethtool_ops en75_ethtool_ops = {
+@@ -540,6 +606,8 @@
+ 
+ 	ndev->features |= ndev->hw_features;
+ 	ndev->vlan_features = ndev->hw_features;
++	ndev->hw_features |= NETIF_F_HW_TC;
++	ndev->features |= NETIF_F_HW_TC;
+ 	ndev->dev.of_node = np;
+ 	SET_NETDEV_DEV(ndev, eth->dev);
+ 

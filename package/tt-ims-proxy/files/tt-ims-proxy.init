@@ -1,0 +1,41 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: LicenseRef-Proprietary
+# Copyright (c) 2026 Emre Yavuzalp. Tum haklari saklidir. / All rights reserved.
+
+START=92
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	local enabled proxy realm auth_user user_file
+
+	enabled="$(uci -q get simple_voip.main.enabled)"
+	proxy="$(uci -q get simple_voip.main.proxy)"
+	realm="$(uci -q get simple_voip.main.realm)"
+	auth_user="$(uci -q get simple_voip.main.auth_user)"
+
+	# Backward-compatible fallback if UCI simple_voip is not yet configured
+	if [ -z "$enabled" ] && [ -s /etc/tt-ims-proxy.user ]; then
+		enabled="1"
+		[ -n "$proxy" ] || proxy="kadikoy.ista.ttimscore.com.tr"
+		[ -n "$realm" ] || realm="ttimscore.com.tr"
+		user_file="/etc/tt-ims-proxy.user"
+	else
+		[ "$enabled" = "1" ] || return 0
+		[ -n "$proxy" ] && [ -n "$realm" ] && [ -n "$auth_user" ] || return 0
+		user_file="/var/run/tt-ims-proxy.user"
+		umask 077
+		printf '%s\n' "$auth_user" > "$user_file"
+		chmod 600 "$user_file"
+	fi
+
+	procd_open_instance
+	procd_set_param command /usr/sbin/tt-ims-proxy "$proxy" "$realm" "$user_file"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger "simple_voip"
+}

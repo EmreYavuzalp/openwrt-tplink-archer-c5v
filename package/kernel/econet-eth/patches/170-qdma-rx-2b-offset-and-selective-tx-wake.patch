@@ -1,0 +1,103 @@
+From: Emre Yavuzalp <emreyavuzalp@gmail.com>
+Subject: econet-eth: enable QDMA RX_2B_OFFSET IP alignment and selective TX queue wake
+
+Port the two performance improvements from cjdelisle/econet_eth PR#17
+(with @ShorterKing's EN751221-family DMA length and cache-sync safety
+fixes):
+
+- Enable QREGS_QCFG_RX_2B_OFFSET when NET_IP_ALIGN == 2 (runtime toggle
+  via rx_2b_offset module parameter), shrink RX descriptor dma_len by 2
+  bytes so max-size frames cannot touch skb_shared_info, sync len + 2
+  bytes from the cache-aligned dma_addr, and reserve EN75_RX_HEADROOM + 2.
+  Eliminates MIPS unaligned-access traps (~44-55/pkt) on CPU-processed
+  traffic (WireGuard, SQM, local router traffic) for both plain Ethernet
+  (14+2=16) and 4-byte MTK DSA-tagged (18+2=20) frames.
+- In en75_poll_tx_complete(), only wake TX queues that are actually
+  stopped instead of waking all 64 queues on every completion poll.
+
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -14,11 +14,21 @@
+ #include "linux/dev_printk.h"
+ #include "linux/types.h"
+ #include <linux/if_vlan.h>
++#include <linux/moduleparam.h>
+ #include <linux/unaligned.h>
+ #include "qdma_desc.h"
+ #include "qdma_regs.h"
+ 
+ #define EN75_WHNAT_TX_RESERVE	32
++
++static bool en75_rx_2b_offset = (NET_IP_ALIGN == 2);
++module_param_named(rx_2b_offset, en75_rx_2b_offset, bool, 0444);
++MODULE_PARM_DESC(rx_2b_offset, "Align QDMA RX IP headers via hardware 2-byte offset");
++
++static inline unsigned int en75_rx_ip_align(void)
++{
++	return en75_rx_2b_offset ? 2 : 0;
++}
+ #include "econet_eth.h"
+ #include "econet_ppe.h"
+ 
+@@ -155,7 +165,8 @@
+ 		WARN_ON_ONCE(e->dma_addr);
+ 		e->buf = page_address(page) + offset;
+ 		e->dma_addr = page_pool_get_dma_addr(page) + offset + EN75_RX_HEADROOM;
+-		e->dma_len = SKB_WITH_OVERHEAD(q->buf_size) - EN75_RX_HEADROOM;
++		e->dma_len = SKB_WITH_OVERHEAD(q->buf_size) - EN75_RX_HEADROOM -
++			     en75_rx_ip_align();
+ 
+ 		WRITE_ONCE(pdesc->info, ((struct desc_info) {
+ 			.word = FIELD_PREP(DESC_INFO_PKT_LEN_MASK, e->dma_len)
+@@ -193,19 +204,21 @@
+ 	WRITE_ONCE(q->desc[cpu_i].pkt_addr, 0);
+ 
+ 	len = get_desc_info_pkt_len(&desc.info);
+-	if (!len || len > SKB_WITH_OVERHEAD(q->buf_size) - EN75_RX_HEADROOM)
++	if (!len || len > SKB_WITH_OVERHEAD(q->buf_size) - EN75_RX_HEADROOM -
++			  en75_rx_ip_align())
+ 		goto return_page;
+ 
+ 	if (WARN_ON_ONCE(is_desc_info_nls(&desc.info)))
+ 		goto return_page;
+ 
+-	dma_sync_single_for_cpu(q->qdma->dev, dma_addr, len, dir);
++	dma_sync_single_for_cpu(q->qdma->dev, dma_addr,
++				len + en75_rx_ip_align(), dir);
+ 
+ 	skb = napi_build_skb(e->buf, q->buf_size);
+ 	if (!skb)
+ 		goto return_page;
+ 
+-	skb_reserve(skb, EN75_RX_HEADROOM);
++	skb_reserve(skb, EN75_RX_HEADROOM + en75_rx_ip_align());
+ 	__skb_put(skb, len);
+ 	skb_mark_for_recycle(skb);
+ 	skb->ip_summed = CHECKSUM_UNNECESSARY;
+@@ -647,8 +660,16 @@
+ 	 * was stopped on ring-full stopped forever: no completion ever maps
+ 	 * to it, so the flows hashed there stall permanently. Wake them all;
+ 	 * en75_dev_xmit re-stops queues while the ring is still full. */
+-	if (wake_dev)
+-		netif_tx_wake_all_queues(wake_dev);
++	if (wake_dev) {
++		unsigned int i;
++
++		for (i = 0; i < wake_dev->num_tx_queues; i++) {
++			struct netdev_queue *txq = netdev_get_tx_queue(wake_dev, i);
++
++			if (netif_tx_queue_stopped(txq))
++				netif_tx_wake_queue(txq);
++		}
++	}
+ 
+ 	if (done < budget && napi_complete(napi)) {
+ 		union en75_irq_purpose purpose = IRQ_PURPOSE(DONE, TX, id);
+@@ -1118,6 +1139,7 @@
+ 	set_qregs_qcfg_check_done(&qcfg, false);
+ 	set_qregs_qcfg_tx_wb_done(&qcfg, true);
+ 	set_qregs_qcfg_burst_size(&qcfg, QREGS_QCFG_BURST_SIZE_128_BYTES);
++	set_qregs_qcfg_rx_2b_offset(&qcfg, en75_rx_2b_offset);
+ 	en75_wreg(qcfg, &qdma->regs->qdma_cfg);
+ 
+ 	en75_wreg(0U, &qdma->regs->tx_int_delay);

@@ -1,0 +1,74 @@
+From: Emre Yavuzalp <emreyavuzalp@gmail.com>
+Subject: econet-eth: debugfs register peek/poke (research aid)
+
+Debug-only: econet_ppe/reg lets frame-engine/GDM registers be read and
+written at run time while working out how the PPE handles the DSA tag.
+
+--- a/econet_ppe.c	2026-09-25 15:24:11.056420441 +0300
++++ b/econet_ppe.c	2026-09-25 15:24:11.072419554 +0300
+@@ -295,6 +295,56 @@
+ };
+ 
+ /*
++ * Research aid: peek/poke frame-engine registers (offset from the ethernet
++ * register base, word aligned, < 0x8000).  echo "r 500" / "w 500 3f04004" >
++ * .../reg, then cat .../reg for the last value read.
++ */
++static u32 en75_dbg_reg_last;
++
++static ssize_t en75_dbg_reg_write(struct file *file, const char __user *ubuf,
++				  size_t len, loff_t *ppos)
++{
++	struct en75_ppe *ppe = file->private_data;
++	unsigned long off = 0, val = 0;
++	char buf[48] = {};
++	char op = 0;
++	int n;
++
++	if (len >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++
++	n = sscanf(buf, "%c %lx %lx", &op, &off, &val);
++	if (n < 2 || (off & 3) || off >= 0x8000)
++		return -EINVAL;
++
++	if (op == 'w' && n == 3)
++		writel(val, ppe->fe + off);
++	else if (op != 'r')
++		return -EINVAL;
++
++	en75_dbg_reg_last = readl(ppe->fe + off);
++	return len;
++}
++
++static ssize_t en75_dbg_reg_read(struct file *file, char __user *ubuf,
++				 size_t len, loff_t *ppos)
++{
++	char buf[16];
++	int n = scnprintf(buf, sizeof(buf), "%08x\n", en75_dbg_reg_last);
++
++	return simple_read_from_buffer(ubuf, len, ppos, buf, n);
++}
++
++static const struct file_operations en75_dbg_reg_fops = {
++	.open		= simple_open,
++	.read		= en75_dbg_reg_read,
++	.write		= en75_dbg_reg_write,
++	.llseek		= default_llseek,
++};
++
++/*
+  * Debug facility: bind one synthetic, STATIC IPv4 HNAPT entry whose egress
+  * PSE port is the CPU. The tuple uses RFC5737 TEST-NET addresses so it can
+  * never match real traffic; the entry exists only to prove the commit path
+@@ -383,6 +433,8 @@
+ 			    &en75_ppe_test_bind_fops);
+ 	debugfs_create_file("foe_slot", 0644, ppe->debugfs, ppe,
+ 			    &en75_ppe_foe_slot_fops);
++	debugfs_create_file("reg", 0600, ppe->debugfs, ppe,
++			    &en75_dbg_reg_fops);
+ 
+ 	if (en75_ppe_offload_init(ppe))
+ 		dev_warn(dev, "flow offload table init failed\n");

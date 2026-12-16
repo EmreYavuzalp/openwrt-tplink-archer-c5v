@@ -1,0 +1,472 @@
+From: Emre Yavuzalp <emreyavuzalp@gmail.com>
+Subject: econet-eth: add PPE L2 bridge flow offload (bridger) for AP/bridge mode
+
+Support TC flower L2 bridge rules (bridger: exact unicast src/dst MAC
+with optional VLAN match, FLOW_ACTION_REDIRECT to a DSA port or Wi-Fi
+WHNAT vif, optional VLAN push/pop) on EN751221 FOE v1:
+
+- Store L2 rules as parent templates in ppe->l2_list (zero overhead in
+  router mode when l2_list is empty).
+- On unbound IPv4/IPv6 TCP/UDP RX miss (crsn 0x0e/0x0f), match (smac,
+  dmac, vlan) against ppe->l2_list and spawn a child L3 FOE subflow
+  (orig == new, EN75_FOE_IB1_BIND_TTL cleared so bridged traffic keeps
+  its IP TTL untouched) bound at the O(1) engine slot.
+- Cap at 256 child subflows per L2 parent with 30s idle reaping via
+  BIND_TIMESTAMP, aggregate child activity for FLOW_CLS_STATS lastused,
+  and reap all owned child FOE slots cleanly on DESTROY or module unload.
+
+--- a/econet_ppe.h
++++ b/econet_ppe.h
+@@ -175,6 +175,9 @@
+ 	EN75_DIAG_WHNAT_HANDED,
+ 	EN75_DIAG_WHNAT_RETURNED,
+ 	EN75_DIAG_WHNAT_FALLBACK,
++	EN75_DIAG_REPL_OK_L2,
++	EN75_DIAG_L2_SUBFLOWS,
++	EN75_DIAG_L2_REAPED,
+ 	EN75_DIAG_COUNT,
+ };
+ extern u32 en75_diag[EN75_DIAG_COUNT];
+@@ -202,6 +205,8 @@
+ 	/* tuple -> en75_flow_entry map, drives the RX-hint commit. */
+ 	struct rhashtable	tuple_table;
+ 	bool			tuple_table_ready;
++	/* L2 bridge flow templates (bridger), protected by foe_lock. */
++	struct list_head	l2_list;
+ };
+ 
+ /**
+--- a/econet_ppe_offload.c
++++ b/econet_ppe_offload.c
+@@ -431,6 +431,25 @@
+ 	unsigned long last_scan;	/* jiffies of last engine-slot scan */
+ 	unsigned long last_used;	/* jiffies of last observed hw activity */
+ 	u16 last_ts;			/* last observed FOE BIND_TIMESTAMP */
++	/* L2 bridge template fields (when is_l2 == true) */
++	bool is_l2;
++	u8 l2_smac[ETH_ALEN];
++	u8 l2_dmac[ETH_ALEN];
++	u16 l2_vlan;
++	struct list_head l2_node;
++	struct list_head l2_children;
++	unsigned int l2_nchildren;
++};
++
++#define EN75_PPE_L2_MAX_SUBFLOWS	256
++#define EN75_PPE_L2_SUBFLOW_IDLE	(30 * HZ)
++
++struct en75_l2_subflow {
++	struct list_head list;
++	struct en75_foe_entry foe;
++	u32 hash;
++	u16 last_ts;
++	unsigned long last_used;
+ };
+ 
+ static const struct rhashtable_params en75_flow_ht_params = {
+@@ -675,6 +694,142 @@
+ }
+ 
+ static int
++en75_ppe_l2_offload_replace(struct en75_ppe *ppe, struct flow_cls_offload *f)
++{
++	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
++	struct flow_match_eth_addrs addrs;
++	struct flow_action_entry *act;
++	struct en75_flow_entry *entry;
++	struct net_device *odev = NULL;
++	struct en75_foe_entry foe;
++	u16 in_vlan = 0, out_vlan = 0;
++	bool vlan_push = false;
++	bool vlan_pop = false;
++	bool to_cpu = false;
++	int dsa_port = -ENODEV;
++	unsigned long flags;
++	int err, i;
++
++	flow_rule_match_eth_addrs(rule, &addrs);
++	if (!is_broadcast_ether_addr(addrs.mask->src) ||
++	    !is_broadcast_ether_addr(addrs.mask->dst) ||
++	    !is_valid_ether_addr(addrs.key->src) ||
++	    !is_valid_ether_addr(addrs.key->dst)) {
++		en75_diag[EN75_DIAG_REPL_REJ_MAC]++;
++		return -EOPNOTSUPP;
++	}
++
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
++		struct flow_match_vlan match;
++
++		flow_rule_match_vlan(rule, &match);
++		if (match.mask->vlan_id != VLAN_VID_MASK)
++			return -EOPNOTSUPP;
++		in_vlan = match.key->vlan_id;
++	}
++
++	flow_action_for_each(i, act, &rule->action) {
++		switch (act->id) {
++		case FLOW_ACTION_REDIRECT:
++			odev = act->dev;
++			break;
++		case FLOW_ACTION_VLAN_PUSH:
++			if (vlan_push || act->vlan.proto != htons(ETH_P_8021Q)) {
++				en75_diag[EN75_DIAG_REPL_REJ_ACT]++;
++				return -EOPNOTSUPP;
++			}
++			vlan_push = true;
++			out_vlan = act->vlan.vid;
++			break;
++		case FLOW_ACTION_VLAN_POP:
++			vlan_pop = true;
++			break;
++		default:
++			en75_diag[EN75_DIAG_REPL_REJ_ACT]++;
++			return -EOPNOTSUPP;
++		}
++	}
++
++	if (in_vlan && !vlan_pop) {
++		if (vlan_push) {
++			/* Stacked VLANs are not supported with DSA tags. */
++			en75_diag[EN75_DIAG_REPL_REJ_ACT]++;
++			return -EOPNOTSUPP;
++		}
++		/* Preserve ingress VLAN on egress (PPE strips it otherwise). */
++		vlan_push = true;
++		out_vlan = in_vlan;
++	}
++
++	if (!odev) {
++		en75_diag[EN75_DIAG_REPL_REJ_ODEV]++;
++		return -EOPNOTSUPP;
++	}
++
++	dsa_port = en75_flow_get_dsa_port(&odev);
++	if (odev != ppe->ndev) {
++		if (!READ_ONCE(en75_wifi_offload) ||
++		    (odev->flags & IFF_LOOPBACK) || odev->type != ARPHRD_ETHER ||
++		    vlan_push) {
++			en75_diag[EN75_DIAG_REPL_REJ_ODEV]++;
++			return -EOPNOTSUPP;
++		}
++		to_cpu = true;
++	}
++
++	err = en75_foe_entry_prepare(&foe, EN75_PPE_PKT_TYPE_IPV4_HNAPT,
++				     IPPROTO_TCP,
++				     to_cpu ? EN75_PPE_PSE_CPU_PORT :
++					      EN75_PPE_PSE_GDM1_PORT,
++				     addrs.key->src, addrs.key->dst);
++	if (err)
++		return err;
++
++	/* L2 bridging must not decrement the IP TTL. */
++	foe.ib1 &= ~EN75_FOE_IB1_BIND_TTL;
++
++	if (dsa_port >= 0) {
++		en75_foe_entry_set_dsa(&foe, dsa_port);
++		en75_foe_entry_set_queue(&foe, 3 + dsa_port);
++	}
++	if (vlan_push)
++		en75_foe_entry_set_vlan(&foe, out_vlan);
++
++	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
++	if (!entry)
++		return -ENOMEM;
++
++	entry->cookie = f->cookie;
++	entry->foe = foe;
++	entry->hash = ~0u;
++	entry->state = EN75_FLOW_PENDING;
++	entry->last_used = jiffies;
++	entry->is_l2 = true;
++	ether_addr_copy(entry->l2_smac, addrs.key->src);
++	ether_addr_copy(entry->l2_dmac, addrs.key->dst);
++	entry->l2_vlan = in_vlan;
++	INIT_LIST_HEAD(&entry->l2_node);
++	INIT_LIST_HEAD(&entry->l2_children);
++
++	err = rhashtable_insert_fast(&ppe->flow_table, &entry->node,
++				     en75_flow_ht_params);
++	if (err < 0) {
++		kfree(entry);
++		return err;
++	}
++
++	spin_lock_irqsave(&ppe->foe_lock, flags);
++	list_add_tail(&entry->l2_node, &ppe->l2_list);
++	spin_unlock_irqrestore(&ppe->foe_lock, flags);
++
++	if (to_cpu)
++		en75_cpu_odev_register(odev, addrs.key->src, addrs.key->dst);
++	en75_diag[EN75_DIAG_REPL_OK_L2]++;
++
++	return 0;
++}
++
++static int
+ en75_ppe_offload_replace(struct en75_ppe *ppe, struct flow_cls_offload *f)
+ {
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+@@ -697,6 +852,10 @@
+ 	if (rhashtable_lookup(&ppe->flow_table, &f->cookie, en75_flow_ht_params))
+ 		return -EEXIST;
+ 
++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ETH_ADDRS) &&
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
++		return en75_ppe_l2_offload_replace(ppe, f);
++
+ 	/* The flowtable always tags the rule with the ingress meta key. */
+ 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
+ 		en75_diag[EN75_DIAG_REPL_REJ_BASIC]++;
+@@ -1079,6 +1238,39 @@
+ 	return FIELD_GET(EN75_FOE_IB1_STATE, ib1) != EN75_FOE_STATE_BIND;
+ }
+ 
++static void en75_ppe_l2_reap_locked(struct en75_ppe *ppe,
++				    struct en75_flow_entry *parent, bool all)
++{
++	struct en75_l2_subflow *sf, *tmp;
++
++	lockdep_assert_held(&ppe->foe_lock);
++
++	list_for_each_entry_safe(sf, tmp, &parent->l2_children, list) {
++		bool owned = en75_ppe_slot_owned(ppe, sf->hash, &sf->foe);
++
++		if (owned) {
++			u32 ib1 = le32_to_cpu(READ_ONCE(ppe->foe[sf->hash].ib1));
++			u16 ts = ib1 & EN75_FOE_IB1_BIND_TIMESTAMP;
++
++			if (ts != sf->last_ts) {
++				sf->last_ts = ts;
++				sf->last_used = jiffies;
++			}
++		}
++		if (!all && owned &&
++		    time_before(jiffies,
++				sf->last_used + EN75_PPE_L2_SUBFLOW_IDLE))
++			continue;
++
++		if (owned)
++			__en75_ppe_foe_clear(ppe, sf->hash);
++		list_del(&sf->list);
++		parent->l2_nchildren--;
++		en75_diag[EN75_DIAG_L2_REAPED]++;
++		kfree(sf);
++	}
++}
++
+ static int
+ en75_ppe_offload_destroy(struct en75_ppe *ppe, struct flow_cls_offload *f)
+ {
+@@ -1090,20 +1282,25 @@
+ 	if (!entry)
+ 		return -ENOENT;
+ 
+-	rhashtable_remove_fast(&ppe->tuple_table, &entry->tuple_node,
+-			       en75_tuple_ht_params);
++	if (!entry->is_l2)
++		rhashtable_remove_fast(&ppe->tuple_table, &entry->tuple_node,
++				       en75_tuple_ht_params);
+ 	rhashtable_remove_fast(&ppe->flow_table, &entry->node,
+ 			       en75_flow_ht_params);
+ 
+ 	/*
+ 	 * Serialise the slot teardown and the DEAD transition against a
+-	 * concurrent RX-hint commit, and only clear the hardware slot if it
+-	 * still belongs to this flow (it may have aged out and been reused).
++	 * concurrent RX-hint commit, and only clear hardware slots that
++	 * still belong to this flow.
+ 	 */
+ 	spin_lock_irqsave(&ppe->foe_lock, flags);
+-	if (entry->state == EN75_FLOW_COMMITTED &&
+-	    en75_ppe_slot_owned(ppe, entry->hash, &entry->foe))
++	if (entry->is_l2) {
++		list_del_init(&entry->l2_node);
++		en75_ppe_l2_reap_locked(ppe, entry, true);
++	} else if (entry->state == EN75_FLOW_COMMITTED &&
++		   en75_ppe_slot_owned(ppe, entry->hash, &entry->foe)) {
+ 		__en75_ppe_foe_clear(ppe, entry->hash);
++	}
+ 	entry->state = EN75_FLOW_DEAD;
+ 	spin_unlock_irqrestore(&ppe->foe_lock, flags);
+ 
+@@ -1130,7 +1327,15 @@
+ 	 * PENDING and let inactive or never-bound flows expire naturally.
+ 	 */
+ 	spin_lock_irqsave(&ppe->foe_lock, flags);
+-	if (entry->state == EN75_FLOW_COMMITTED) {
++	if (entry->is_l2) {
++		struct en75_l2_subflow *sf;
++
++		en75_ppe_l2_reap_locked(ppe, entry, false);
++		list_for_each_entry(sf, &entry->l2_children, list) {
++			if (time_after(sf->last_used, entry->last_used))
++				entry->last_used = sf->last_used;
++		}
++	} else if (entry->state == EN75_FLOW_COMMITTED) {
+ 		if (en75_ppe_slot_owned(ppe, entry->hash, &entry->foe)) {
+ 			u32 ib1 = le32_to_cpu(READ_ONCE(ppe->foe[entry->hash].ib1));
+ 			u16 ts = ib1 & EN75_FOE_IB1_BIND_TIMESTAMP;
+@@ -1344,6 +1549,116 @@
+ 	return true;
+ }
+ 
++static void en75_ppe_l2_rx_commit(struct en75_ppe *ppe, struct sk_buff *skb,
++				  const struct en75_flow_tuple *key,
++				  u32 hw_slot, u8 crsn, bool has_dsa_tag)
++{
++	struct en75_flow_entry *parent = NULL, *cur;
++	struct en75_l2_subflow *sf = NULL, *iter;
++	struct en75_foe_entry foe;
++	u32 cand, ib1_mask, ib2_mask, *dst_ib2;
++	struct en75_foe_mac_info *dst_l2, *src_l2;
++	unsigned int etype_off;
++	u16 in_vlan = 0, ts;
++	unsigned long flags;
++	int pkt_type;
++
++	if ((crsn != 0x0e && crsn != 0x0f) || skb->len < ETH_HLEN)
++		return;
++
++	etype_off = has_dsa_tag ? ETH_HLEN + 2 : ETH_HLEN - 2;
++	if (skb->len >= etype_off + VLAN_HLEN &&
++	    get_unaligned_be16(skb->data + etype_off) == ETH_P_8021Q)
++		in_vlan = get_unaligned_be16(skb->data + etype_off + 2) & VLAN_VID_MASK;
++
++	spin_lock_irqsave(&ppe->foe_lock, flags);
++	list_for_each_entry(cur, &ppe->l2_list, l2_node) {
++		if (cur->l2_vlan == in_vlan &&
++		    ether_addr_equal(cur->l2_dmac, skb->data) &&
++		    ether_addr_equal(cur->l2_smac, skb->data + ETH_ALEN)) {
++			parent = cur;
++			break;
++		}
++	}
++	if (!parent)
++		goto out_unlock;
++
++	pkt_type = key->is_v6 ? EN75_PPE_PKT_TYPE_IPV6_ROUTE_5T :
++				EN75_PPE_PKT_TYPE_IPV4_HNAPT;
++	en75_foe_entry_prepare(&foe, pkt_type, key->l4proto,
++			       EN75_PPE_PSE_GDM1_PORT,
++			       parent->l2_smac, parent->l2_dmac);
++	if (key->is_v6) {
++		__be32 src6[4], dst6[4];
++
++		memcpy(src6, key->src, sizeof(src6));
++		memcpy(dst6, key->dst, sizeof(dst6));
++		en75_foe_entry_set_ipv6_tuple(&foe, src6, key->sport,
++					      dst6, key->dport);
++		dst_ib2 = &foe.ipv6.ib2;
++		dst_l2 = &foe.ipv6.l2;
++	} else {
++		en75_foe_entry_set_ipv4_tuple(&foe, false, key->src[0], key->sport,
++					      key->dst[0], key->dport);
++		en75_foe_entry_set_ipv4_tuple(&foe, true, key->src[0], key->sport,
++					      key->dst[0], key->dport);
++		dst_ib2 = &foe.ipv4.ib2;
++		dst_l2 = &foe.ipv4.l2;
++	}
++
++	/* Copy egress encoding (PSE port, queue, DSA/VLAN tag) from parent. */
++	ib1_mask = EN75_FOE_IB1_BIND_VLAN_LAYER | EN75_FOE_IB1_BIND_VLAN_TAG;
++	ib2_mask = EN75_FOE_IB2_DEST_PORT | EN75_FOE_IB2_PSE_QOS | EN75_FOE_IB2_QID;
++	foe.ib1 = (foe.ib1 & ~(ib1_mask | EN75_FOE_IB1_BIND_TTL)) |
++		  (parent->foe.ib1 & ib1_mask);
++	*dst_ib2 = (*dst_ib2 & ~ib2_mask) | (parent->foe.ipv4.ib2 & ib2_mask);
++	src_l2 = &parent->foe.ipv4.l2;
++	dst_l2->etype = src_l2->etype;
++	dst_l2->vlan1 = src_l2->vlan1;
++	dst_l2->vlan2 = src_l2->vlan2;
++
++	cand = (hw_slot + (hw_slot % 5) * EN75_PPE_ENTRIES) * 2 / 5;
++	if (!en75_ppe_slot_matches(ppe, cand, &foe))
++		goto out_unlock;
++
++	list_for_each_entry(iter, &parent->l2_children, list) {
++		if (iter->hash == cand) {
++			sf = iter;
++			break;
++		}
++	}
++
++	if (!sf) {
++		if (parent->l2_nchildren >= EN75_PPE_L2_MAX_SUBFLOWS) {
++			en75_ppe_l2_reap_locked(ppe, parent, false);
++			if (parent->l2_nchildren >= EN75_PPE_L2_MAX_SUBFLOWS)
++				goto out_unlock;
++		}
++
++		sf = kzalloc(sizeof(*sf), GFP_ATOMIC);
++		if (!sf)
++			goto out_unlock;
++		list_add_tail(&sf->list, &parent->l2_children);
++		parent->l2_nchildren++;
++	}
++
++	ts = en75_ppe_timestamp(ppe);
++	foe.ib1 &= ~(EN75_FOE_IB1_STATE | EN75_FOE_IB1_BIND_TIMESTAMP);
++	foe.ib1 |= FIELD_PREP(EN75_FOE_IB1_STATE, EN75_FOE_STATE_BIND) | ts;
++	__en75_ppe_foe_commit(ppe, cand, &foe);
++
++	sf->foe = foe;
++	sf->hash = cand;
++	sf->last_ts = ts;
++	sf->last_used = jiffies;
++	parent->last_used = jiffies;
++	en75_diag[EN75_DIAG_L2_SUBFLOWS]++;
++	en75_diag[key->is_v6 ? EN75_DIAG_RXC_BOUND6 : EN75_DIAG_RXC_BOUND4]++;
++
++out_unlock:
++	spin_unlock_irqrestore(&ppe->foe_lock, flags);
++}
++
+ void en75_ppe_offload_rx_commit(struct en75_ppe *ppe, struct sk_buff *skb,
+ 				u32 hw_slot, u8 crsn, bool has_dsa_tag)
+ {
+@@ -1368,6 +1683,9 @@
+ 	entry = rhashtable_lookup(&ppe->tuple_table, &key,
+ 				  en75_tuple_ht_params);
+ 	if (!entry) {
++		if (!list_empty(&ppe->l2_list))
++			en75_ppe_l2_rx_commit(ppe, skb, &key, hw_slot,
++					      crsn, has_dsa_tag);
+ 		en75_diag[key.is_v6 ? EN75_DIAG_RXC_NOLK6 :
+ 				      EN75_DIAG_RXC_NOLK4]++;
+ 	} else {
+@@ -1609,6 +1927,9 @@
+ 	[EN75_DIAG_WHNAT_HANDED] = "whnat_handed",
+ 	[EN75_DIAG_WHNAT_RETURNED] = "whnat_returned",
+ 	[EN75_DIAG_WHNAT_FALLBACK] = "whnat_fallback",
++	[EN75_DIAG_REPL_OK_L2] = "repl_ok_l2",
++	[EN75_DIAG_L2_SUBFLOWS] = "l2_subflows",
++	[EN75_DIAG_L2_REAPED] = "l2_reaped",
+ };
+ 
+ static int en75_diag_show(struct seq_file *m, void *v)
+@@ -1630,6 +1951,7 @@
+ 	int err;
+ 
+ 	INIT_LIST_HEAD(&ppe->indr_block_list);
++	INIT_LIST_HEAD(&ppe->l2_list);
+ 
+ 	err = rhashtable_init(&ppe->flow_table, &en75_flow_ht_params);
+ 	if (err)
+@@ -1675,6 +1997,17 @@
+ 	/* Drop the tuple index first so no RX commit can find an entry while
+ 	 * the cookie table is being torn down and the entries freed.
+ 	 */
++	{
++		struct en75_flow_entry *parent, *tmp;
++		unsigned long flags;
++
++		spin_lock_irqsave(&ppe->foe_lock, flags);
++		list_for_each_entry_safe(parent, tmp, &ppe->l2_list, l2_node) {
++			list_del_init(&parent->l2_node);
++			en75_ppe_l2_reap_locked(ppe, parent, true);
++		}
++		spin_unlock_irqrestore(&ppe->foe_lock, flags);
++	}
+ 	rhashtable_destroy(&ppe->tuple_table);
+ 	rhashtable_free_and_destroy(&ppe->flow_table, en75_flow_free_cb, NULL);
+ }

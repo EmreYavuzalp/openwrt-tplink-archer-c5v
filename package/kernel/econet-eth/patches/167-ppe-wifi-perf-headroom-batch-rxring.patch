@@ -1,0 +1,378 @@
+From: Emre Yavuzalp <emreyavuzalp@gmail.com>
+Subject: econet-eth: optimize PPE Wi-Fi download (128B RX headroom, batched xmit, 512 RX ring, 0x0f rebind)
+
+Four targeted throughput improvements for the PPE CPU-egress Wi-Fi
+offload path on EN751221 + MT76x2E:
+
+1. Reserve 128 bytes of cache-line-aligned RX headroom in every QDMA RX
+   page_pool fragment (EN75_RX_HEADROOM = 128, leaving 1600B max frame
+   in the 2048B fragment). Previously skb_headroom() was 0, forcing
+   mac80211/mt76 to call pskb_expand_head() (kmalloc + 1500B memcpy +
+   kfree) on every single offloaded Wi-Fi packet and breaking page_pool
+   recycling. Also sync only 'len' bytes in dma_sync_single_for_cpu().
+2. Batch crsn 0x16 (HIT_BIND_FORCE_CPU) frames per egress device across
+   each NAPI poll and flush them as a single skb->next list into
+   dev_queue_xmit() (matching airoha_whnat_batch_flush), after refilling
+   the RX ring.
+3. Grow QDMA RX ring 0 and its page_pool from 128/256 to 512/512
+   (matching airoha_eth RX_DSCP_NUM(0)) to absorb 4x larger bursts.
+4. Re-bind flows on crsn 0x0f (HIT_UNBIND_RATE_REACHED) when the
+   hardware reports an UNBIND slot for a flow whose software state is
+   already COMMITTED (aged out or initial UN_HIT hash mismatch), fixing
+   ~25% of flows remaining stuck on crsn_0f / rxc_notpending.
+
+--- a/econet_eth.c
++++ b/econet_eth.c
+@@ -284,7 +284,7 @@
+ {
+ 	memset(cfg, 0, sizeof(*cfg));
+ 	for (int i = 0; i < QDMA_NUM_CHAINS; i++)
+-		cfg->num_rx_descs[i] = 128;
++		cfg->num_rx_descs[i] = (i == 0) ? 512 : 128;
+ 	for (int i = 0; i < QDMA_NUM_CHAINS; i++)
+ 		cfg->num_tx_descs[i] = 128;
+ 	for (int i = 0; i < QDMA_NUM_TX_DONE; i++)
+
+--- a/econet_ppe.h
++++ b/econet_ppe.h
+@@ -260,8 +260,25 @@
+  * @hw_slot - the exact slot the engine will search - so subsequent packets hit.
+  */
+ struct sk_buff;
+-bool en75_ppe_offload_rx_cpu_xmit(struct en75_ppe *ppe, struct sk_buff *skb);
++struct sk_buff_head;
++
++#define EN75_CPU_XMIT_BATCH_DEVS	4
++
++struct en75_cpu_xmit_batch {
++	struct net_device *dev[EN75_CPU_XMIT_BATCH_DEVS];
++	struct sk_buff_head queue[EN75_CPU_XMIT_BATCH_DEVS];
++	int count;
++};
++
++static inline void en75_cpu_xmit_batch_init(struct en75_cpu_xmit_batch *b)
++{
++	b->count = 0;
++}
++
++bool en75_ppe_offload_rx_cpu_xmit(struct en75_ppe *ppe, struct sk_buff *skb,
++				  struct en75_cpu_xmit_batch *batch);
++void en75_ppe_offload_rx_cpu_flush(struct en75_cpu_xmit_batch *batch);
+ void en75_ppe_offload_rx_commit(struct en75_ppe *ppe, struct sk_buff *skb,
+-				u32 hw_slot);
++				u32 hw_slot, u8 crsn);
+ 
+ #endif /* ECONET_PPE_H */
+
+--- a/econet_ppe_offload.c
++++ b/econet_ppe_offload.c
+@@ -40,6 +40,7 @@
+ #include <linux/slab.h>
+ #include <net/dsa.h>
+ #include <net/flow_offload.h>
++#include <net/sch_generic.h>
+ #include <net/pkt_cls.h>
+ 
+ #include "econet_ppe.h"
+@@ -919,11 +920,60 @@
+ 	return -1;
+ }
+ 
+-bool en75_ppe_offload_rx_cpu_xmit(struct en75_ppe *ppe, struct sk_buff *skb)
++static bool en75_dev_queueless(struct net_device *dev)
++{
++	unsigned int i;
++
++	for (i = 0; i < dev->real_num_tx_queues; i++) {
++		struct netdev_queue *txq = netdev_get_tx_queue(dev, i);
++
++		if (rcu_dereference_bh(txq->qdisc)->enqueue)
++			return false;
++	}
++
++	return true;
++}
++
++void en75_ppe_offload_rx_cpu_flush(struct en75_cpu_xmit_batch *batch)
++{
++	int i;
++
++	if (!batch->count)
++		return;
++
++	rcu_read_lock_bh();
++	for (i = 0; i < batch->count; i++) {
++		struct net_device *dev = batch->dev[i];
++		struct sk_buff_head *q = &batch->queue[i];
++		struct sk_buff *skb, *head = NULL, *tail = NULL;
++
++		if (q->qlen > 1 && en75_dev_queueless(dev) &&
++		    !dev_nit_active(dev)) {
++			while ((skb = __skb_dequeue(q))) {
++				if (!head)
++					head = skb;
++				else
++					tail->next = skb;
++				tail = skb;
++			}
++			tail->next = NULL;
++			dev_queue_xmit(head);
++		} else {
++			while ((skb = __skb_dequeue(q)))
++				dev_queue_xmit(skb);
++		}
++		dev_put(dev);
++	}
++	rcu_read_unlock_bh();
++	batch->count = 0;
++}
++
++bool en75_ppe_offload_rx_cpu_xmit(struct en75_ppe *ppe, struct sk_buff *skb,
++				  struct en75_cpu_xmit_batch *batch)
+ {
+ 	struct net_device *odev;
+ 	struct ethhdr *eh;
+-	int ifindex;
++	int ifindex, i;
+ 
+ 	if (IS_ERR_OR_NULL(ppe) || !ppe->ndev)
+ 		return false;
+@@ -961,6 +1011,26 @@
+ 	skb_set_network_header(skb, ETH_HLEN);
+ 	skb->ip_summed = CHECKSUM_NONE;	/* PPE already updated checksums */
+ 	en75_diag[EN75_DIAG_RX_CPU_XMIT]++;
++
++	if (batch) {
++		for (i = 0; i < batch->count; i++) {
++			if (batch->dev[i] == odev) {
++				__skb_queue_tail(&batch->queue[i], skb);
++				rcu_read_unlock();
++				return true;
++			}
++		}
++		if (batch->count < EN75_CPU_XMIT_BATCH_DEVS) {
++			i = batch->count++;
++			dev_hold(odev);
++			batch->dev[i] = odev;
++			__skb_queue_head_init(&batch->queue[i]);
++			__skb_queue_tail(&batch->queue[i], skb);
++			rcu_read_unlock();
++			return true;
++		}
++	}
++
+ 	dev_queue_xmit(skb);
+ 	rcu_read_unlock();
+ 
+@@ -968,7 +1038,7 @@
+ }
+ 
+ void en75_ppe_offload_rx_commit(struct en75_ppe *ppe, struct sk_buff *skb,
+-				u32 hw_slot)
++				u32 hw_slot, u8 crsn)
+ {
+ 	struct en75_flow_entry *entry;
+ 	struct en75_flow_tuple key;
+@@ -994,6 +1064,36 @@
+ 		en75_diag[key.is_v6 ? EN75_DIAG_RXC_NOLK6 :
+ 				      EN75_DIAG_RXC_NOLK4]++;
+ 	} else if (READ_ONCE(entry->state) != EN75_FLOW_PENDING) {
++		/* If hardware signals HIT_UNBIND_RATE_REACHED (0x0f) for a
++		 * flow we think is already COMMITTED (aged out or initially
++		 * placed at a non-matching hash slot), re-bind at the exact
++		 * O(1) UNBIND slot the engine just reported. */
++		if (crsn == 0x0f &&
++		    READ_ONCE(entry->state) == EN75_FLOW_COMMITTED &&
++		    !time_before(jiffies,
++				 READ_ONCE(entry->last_scan) + EN75_PPE_SCAN_BACKOFF)) {
++			u32 cand = (hw_slot + (hw_slot % 5) * EN75_PPE_ENTRIES) * 2 / 5;
++
++			WRITE_ONCE(entry->last_scan, jiffies);
++			if (en75_ppe_slot_matches(ppe, cand, &entry->foe)) {
++				spin_lock_irqsave(&ppe->foe_lock, flags);
++				if (entry->state == EN75_FLOW_COMMITTED &&
++				    en75_ppe_slot_matches(ppe, cand, &entry->foe)) {
++					struct en75_foe_entry e = entry->foe;
++
++					e.ib1 &= ~(EN75_FOE_IB1_STATE | EN75_FOE_IB1_BIND_TIMESTAMP);
++					e.ib1 |= FIELD_PREP(EN75_FOE_IB1_STATE, EN75_FOE_STATE_BIND);
++					e.ib1 |= en75_ppe_timestamp(ppe);
++					__en75_ppe_foe_commit(ppe, cand, &e);
++					entry->hash = cand;
++					en75_diag[key.is_v6 ? EN75_DIAG_RXC_BOUND6 :
++							      EN75_DIAG_RXC_BOUND4]++;
++				}
++				spin_unlock_irqrestore(&ppe->foe_lock, flags);
++				rcu_read_unlock();
++				return;
++			}
++		}
+ 		en75_diag[EN75_DIAG_RXC_NOTPEND]++;
+ 	} else if (time_before(jiffies,
+ 			       READ_ONCE(entry->last_scan) + EN75_PPE_SCAN_BACKOFF)) {
+
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -125,6 +125,11 @@
+ 	const struct en75_soc_data	*soc;
+ };
+ 
++/* Reserve cache-line-aligned headroom in every QDMA RX fragment so
++ * mac80211/mt76 can push 802.11 + CCMP + TXWI headers in place without
++ * pskb_expand_head() + 1500B memcpy on every offloaded Wi-Fi packet. */
++#define EN75_RX_HEADROOM	128
++
+ static void en75_fill_rx_queue(struct en75_q_rx *q, u32 end_i)
+ {
+ 	u32 ndesc = q->ndesc;
+@@ -145,8 +150,8 @@
+ 
+ 		WARN_ON_ONCE(e->dma_addr);
+ 		e->buf = page_address(page) + offset;
+-		e->dma_addr = page_pool_get_dma_addr(page) + offset;
+-		e->dma_len = SKB_WITH_OVERHEAD(q->buf_size);
++		e->dma_addr = page_pool_get_dma_addr(page) + offset + EN75_RX_HEADROOM;
++		e->dma_len = SKB_WITH_OVERHEAD(q->buf_size) - EN75_RX_HEADROOM;
+ 
+ 		WRITE_ONCE(pdesc->info, ((struct desc_info) {
+ 			.word = FIELD_PREP(DESC_INFO_PKT_LEN_MASK, e->dma_len)
+@@ -163,21 +168,20 @@
+ }
+ 
+ static void en75_qdma_rx_process_one(struct en75_q_rx *q, u32 cpu_i,
+-				     enum dma_data_direction dir)
++				     enum dma_data_direction dir,
++				     struct en75_cpu_xmit_batch *batch)
+ {
+ 	struct en75_q_rx_ent *e = &q->entry[cpu_i];
++	dma_addr_t dma_addr = e->dma_addr;
+ 	struct sk_buff *skb;
+ 	struct page *page;
+ 	struct desc desc;
+ 	u32 hash;
+-	u8 sport;
++	u8 sport, crsn;
+ 	int len;
+ 
+ 	memcpy(&desc, &q->desc[cpu_i], sizeof(desc));
+ 
+-	dma_sync_single_for_cpu(q->qdma->dev, e->dma_addr,
+-				SKB_WITH_OVERHEAD(q->buf_size), dir);
+-	
+ 	/* Not needed but a couple of WARN_ON_ONCE() check this later */
+ 	e->dma_addr = 0;
+ 
+@@ -185,16 +189,19 @@
+ 	WRITE_ONCE(q->desc[cpu_i].pkt_addr, 0);
+ 
+ 	len = get_desc_info_pkt_len(&desc.info);
+-	if (!len || len > SKB_WITH_OVERHEAD(q->buf_size))
++	if (!len || len > SKB_WITH_OVERHEAD(q->buf_size) - EN75_RX_HEADROOM)
+ 		goto return_page;
+ 
+ 	if (WARN_ON_ONCE(is_desc_info_nls(&desc.info)))
+ 		goto return_page;
+ 
++	dma_sync_single_for_cpu(q->qdma->dev, dma_addr, len, dir);
++
+ 	skb = napi_build_skb(e->buf, q->buf_size);
+ 	if (!skb)
+ 		goto return_page;
+ 
++	skb_reserve(skb, EN75_RX_HEADROOM);
+ 	__skb_put(skb, len);
+ 	skb_mark_for_recycle(skb);
+ 	skb->ip_summed = CHECKSUM_UNNECESSARY;
+@@ -204,9 +211,10 @@
+ 		     PKT_HASH_TYPE_L4);
+ 
+ 
+-	en75_diag_crsn[get_erx_crsn(&desc.msg.erx) & 31]++;
++	crsn = get_erx_crsn(&desc.msg.erx);
++	en75_diag_crsn[crsn & 31]++;
+ 
+-	switch (get_erx_crsn(&desc.msg.erx)) {
++	switch (crsn) {
+ 	case 0x0d:	/* UN_HIT: search miss. Under SEARCH_MISS=FORWARD the engine
+ 			 * does not auto-learn, so this is the normal path for a
+ 			 * not-yet-bound flow. The offload code computes the engine
+@@ -214,14 +222,16 @@
+ 			 * binding from UN_HIT is correct and necessary now. */
+ 	case 0x0e:	/* HIT_UNBIND: an UNBIND entry exists for this flow. */
+ 	case 0x0f:	/* HIT_UNBIND_RATE_REACHED: the engine wants this flow bound. */
+-		en75_ppe_offload_rx_commit(en75_eth_ppe(q->qdma->eth), skb, hash);
++		en75_ppe_offload_rx_commit(en75_eth_ppe(q->qdma->eth), skb,
++					   hash, crsn);
+ 		break;
+ 	case 0x16: {	/* HIT_BIND_FORCE_CPU: a bound entry was hit. Log once
+ 			 * so the offload path can be confirmed on hardware. */
+ 		static bool en75_ppe_hit_logged;
+ 
+ 		/* CPU-egress (Wi-Fi) flow: already NATed by the PPE. */
+-		if (en75_ppe_offload_rx_cpu_xmit(en75_eth_ppe(q->qdma->eth), skb))
++		if (en75_ppe_offload_rx_cpu_xmit(en75_eth_ppe(q->qdma->eth),
++						 skb, batch))
+ 			return;
+ 
+ 		if (!READ_ONCE(en75_ppe_hit_logged)) {
+@@ -250,21 +260,25 @@
+ {
+ 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
+ 	u32 hardware_i = en75_rreg(&q->qchain_regs->rx_hwi);
++	struct en75_cpu_xmit_batch batch;
+ 	int ndesc = q->ndesc;
+ 	u32 cpu_i;
+ 	int done;
+ 
++	en75_cpu_xmit_batch_init(&batch);
++
+ 	/* The stored value of cpu_i is the last entry actually handled.
+ 	 * Whereas hardware_i is the next entry that has not yet been received.
+ 	 */
+ 	cpu_i = (q->cpu_i + 1) % ndesc;
+ 
+ 	for (done = 0; done < budget && cpu_i != hardware_i; done++) {
+-		en75_qdma_rx_process_one(q, cpu_i, dir);
++		en75_qdma_rx_process_one(q, cpu_i, dir, &batch);
+ 		cpu_i = (cpu_i + 1) % ndesc;
+ 	}
+ 
+ 	en75_fill_rx_queue(q, cpu_i);
++	en75_ppe_offload_rx_cpu_flush(&batch);
+ 
+ 	return done;
+ }
+@@ -727,7 +741,7 @@
+ {
+ 	const struct page_pool_params pp_params = {
+ 		.order = 0,
+-		.pool_size = 256,
++		.pool_size = max(256, ndesc),
+ 		.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV,
+ 		.dma_dir = DMA_FROM_DEVICE,
+ 		.max_len = PAGE_SIZE,
+
+--- a/qdma_regs.h
++++ b/qdma_regs.h
+@@ -1037,8 +1037,8 @@
+  * - Bits 31-16: RING0_SIZE (size of RX ring 0, max 4095)
+  * - Bits 15-0: RING1_SIZE (size of RX ring 1, max 4095)
+  */
+-#define QREGS_RXRING_SIZE_RING0_MASK			GENMASK(31, 16)
+-#define QREGS_RXRING_SIZE_RING1_MASK			GENMASK(15, 0)
++#define QREGS_RXRING_SIZE_RING0_MASK			GENMASK(11, 0)
++#define QREGS_RXRING_SIZE_RING1_MASK			GENMASK(27, 16)
+ 
+ static inline u16 get_qregs_rxring_size_ring0(struct qregs_rxring_size *x) {
+ 	return FIELD_GET(QREGS_RXRING_SIZE_RING0_MASK, x->word);
+@@ -1059,8 +1059,8 @@
+  * - Bits 31-16: RING0_LOW (interrupt threshold for ring 0, max 4095)
+  * - Bits 15-0: RING1_LOW (interrupt threshold for ring 1, max 4095)
+  */
+-#define QREGS_RXRING_LOW_RING0_MASK			GENMASK(31, 16)
+-#define QREGS_RXRING_LOW_RING1_MASK			GENMASK(15, 0)
++#define QREGS_RXRING_LOW_RING0_MASK			GENMASK(11, 0)
++#define QREGS_RXRING_LOW_RING1_MASK			GENMASK(27, 16)
+ 
+ static inline u16 get_qregs_rxring_low_ring0(struct qregs_rxring_low *x) {
+ 	return FIELD_GET(QREGS_RXRING_LOW_RING0_MASK, x->word);

@@ -1,0 +1,34 @@
+From: Emre Yavuzalp <emreyavuzalp@gmail.com>
+Subject: econet-eth: accept DSA special-tag sport values (8 + port) without printk storm
+
+When GDM stag_en is enabled for a DSA conduit (patch 162), the hardware
+encodes the ingress switch port into the QDMA RX descriptor's sport field
+as 8 + switch_port (8..12 for lan4..lan1 and wan) instead of
+ETX_FPORT_GDM1 (1).
+
+en75_get_sport_dev() only accepted ETX_FPORT_GDM1 and logged an
+unratelimited dev_info() ("rx: on unexpected fport %d") on every single
+CPU-bound RX packet. With console loglevel 7 this blocked NAPI RX for
+~6.4 ms per packet over the 115200-baud UART (pushing LAN ping from
+<1 ms to >7.5 ms) and locked up the router under traffic bursts.
+
+Recognise sport >= 8 as valid GDM1 ingress when eth->ports[0] uses DSA
+(matching cjdelisle/econet_eth PR#18) and ratelimit the fallback warning.
+
+--- a/econet_eth.c
++++ b/econet_eth.c
+@@ -150,8 +150,12 @@
+ 	if (sport == ETX_FPORT_GDM2) {
+ 		return eth->ports[1];
+ 	} else {
+-		if (sport != ETX_FPORT_GDM1)
+-			dev_info(eth->pub.dev, "rx: on unexpected fport %d\n", sport);
++		/* With GDM special tag enabled, 8 + switch port = GDM1 */
++		if (sport != ETX_FPORT_GDM1 &&
++		    !(eth->ports[0] && netdev_uses_dsa(eth->ports[0]) &&
++		      sport >= 8))
++			dev_info_ratelimited(eth->pub.dev,
++					     "rx: on unexpected fport %d\n", sport);
+ 		return eth->ports[0];
+ 	}
+ }

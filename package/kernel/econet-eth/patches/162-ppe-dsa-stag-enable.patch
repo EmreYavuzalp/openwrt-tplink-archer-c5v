@@ -1,0 +1,68 @@
+From: Emre Yavuzalp <emreyavuzalp@gmail.com>
+Subject: econet-eth: en75_dev_open - actually enable the GDM special tag for DSA ports
+
+The DSA bring-up left a "TODO DSA" stub in en75_dev_open() that was never
+wired to econet_eth's own register API (it was copy-pasted from the
+airoha_eth driver and references symbols - qdma->eth, airoha_fe_set(),
+REG_GDM_INGRESS_CFG() - that don't exist here). Without this, the GDM
+never tells the hardware that frames on a DSA-managed port carry the MTK
+special tag, so the PPE's RX classifier tries to parse DSA-tagged ingress
+as a plain untagged frame, fails (crsn 0x07, confirmed via the diag
+counters added in patch 156: crsn_07 climbing into the hundreds of
+thousands with zero FOE binds), and rxc_call never fires at all.
+
+gdm_regs.h already exposes the matching register for this - stag_en
+(FE+0x510) - which reads 0x81000000 at reset on EN751221. Use a
+read-modify-write on BIT(0) under port->reg_lock so the upper bits
+(0x8100) are preserved rather than clobbered to zero.
+
+--- a/econet_port.c
++++ b/econet_port.c
+@@ -12,6 +12,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/reset.h>
+ #include <linux/of_net.h>
++#include <linux/moduleparam.h>
+ #include <net/flow_offload.h>
+ #include <net/pkt_cls.h>
+ 
+@@ -20,6 +21,10 @@
+ #include "gdm_regs.h"
+ #include "qdma_desc.h"
+ 
++static bool en75_dsa_stag = true;
++module_param_named(dsa_stag, en75_dsa_stag, bool, 0644);
++MODULE_PARM_DESC(dsa_stag, "Enable GDM special-tag parsing for DSA conduits");
++
+ struct en75_hw_stats {
+ 	/* protect concurrent hw_stats accesses */
+ 	spinlock_t lock;
+@@ -196,15 +201,20 @@
+ 	}
+ #endif
+ 
+-	// TODO DSA
+-	// if (netdev_uses_dsa(dev))
+-	// 	airoha_fe_set(qdma->eth, REG_GDM_INGRESS_CFG(port->id),
+-	// 		      GDM_STAG_EN_MASK);
+-	// else
+-	// 	airoha_fe_clear(qdma->eth, REG_GDM_INGRESS_CFG(port->id),
+-	// 			GDM_STAG_EN_MASK);
+-
+ 	guard(spinlock)(&port->reg_lock);
++
++	/* Tell the GDM that this port's ingress carries the MTK special
++	 * (DSA) tag, so the PPE's hardware classifier parses it instead of
++	 * rejecting it as malformed (crsn 0x07). Preserve upper bits
++	 * (0x81000000 at reset on EN751221) with read-modify-write. */
++	{
++		u32 stag = en75_rreg(&port->regs->stag_en);
++
++		stag = (stag & ~BIT(0)) |
++		       (u32)(en75_dsa_stag && netdev_uses_dsa(dev));
++		en75_wreg(stag, &port->regs->stag_en);
++	}
++
+ 	rlt = en75_rreg(&port->regs->rx_len_threshold);
+ 	set_gdm_len_th_runt_len(&rlt, 60);
+ 	set_gdm_len_th_oversize_len(&rlt, ETH_HLEN + dev->mtu + ETH_FCS_LEN);

@@ -1,0 +1,54 @@
+From: Emre Yavuzalp <emreyavuzalp@gmail.com>
+Subject: mt7530: passthrough switch no-op FDB/MDB callbacks to stop -EOPNOTSUPP aborts
+
+On EN751221G (cascaded on-die mt7530-mmio passthrough switch + MCM
+mt7530-mdio switch), DSA tree notifiers for host/bridge FDB and MDB
+entries (e.g. router bridge MACs and bridged Wi-Fi clients) iterate over
+every switch in the tree.
+
+Because mt7530_passthrough_switch_ops left port_fdb_add/del and
+port_mdb_add/del unset, dsa_switch_host_fdb_add() returned -EOPNOTSUPP
+(-122 on MIPS) on the upstream passthrough switch, aborting the notifier
+before reaching the downstream mt7530-mdio switch and logging
+"port N failed to add <mac> vid X to fdb: -122" for every LAN port.
+
+Provide no-op FDB/MDB callbacks on mt7530_passthrough_switch_ops so the
+passthrough switch stays untouched while allowing the downstream switch
+to program FDB/MDB entries cleanly.
+
+--- a/gsw/mt7530.c
++++ b/gsw/mt7530.c
+@@ -3830,6 +3830,22 @@
+ 	return passthrough_ports == 2;
+ }
+ 
++static int
++mt7530_passthrough_port_fdb_noop(struct dsa_switch *ds, int port,
++				 const unsigned char *addr, u16 vid,
++				 struct dsa_db db)
++{
++	return 0;
++}
++
++static int
++mt7530_passthrough_port_mdb_noop(struct dsa_switch *ds, int port,
++				 const struct switchdev_obj_port_mdb *mdb,
++				 struct dsa_db db)
++{
++	return 0;
++}
++
+ /* No manipulation of forwarding rules allowed in passthrough mode */
+ static const struct dsa_switch_ops mt7530_passthrough_switch_ops = {
+ 	.get_tag_protocol	= mtk_get_tag_protocol,
+@@ -3845,6 +3861,10 @@
+ 	.get_stats64		= mt7530_get_stats64,
+ 	.port_enable		= mt7530_port_enable,
+ 	.port_disable		= mt7530_port_disable,
++	.port_fdb_add		= mt7530_passthrough_port_fdb_noop,
++	.port_fdb_del		= mt7530_passthrough_port_fdb_noop,
++	.port_mdb_add		= mt7530_passthrough_port_mdb_noop,
++	.port_mdb_del		= mt7530_passthrough_port_mdb_noop,
+ 	.phylink_get_caps	= mt753x_phylink_get_caps,
+ 	.support_eee		= dsa_supports_eee,
+ 	.set_mac_eee		= mt753x_set_mac_eee,

@@ -1,0 +1,311 @@
+From: Emre Yavuzalp <emreyavuzalp@gmail.com>
+Subject: econet-eth: DSA-aware PPE Wi-Fi download offload (CPU egress / ExtIf)
+
+Port the vendor hw_nat "ExtIf" (CPU-egress) PPE offload path to DSA
+conduit setups (Archer C5v EN751221 + MT7530 DSA + MT7603E/MT7612E).
+
+A flow entering on a wired DSA port (wan/lan1-4, or VLAN over it,
+resolving to ppe->ndev) and leaving on a non-GDM Ethernet device
+(phy0-ap0/phy1-ap0 Wi-Fi AP or br-lan) is bound in the PPE with PSE
+egress = CPU (EN75_PPE_PSE_CPU_PORT) and no DSA/VLAN tag. The PPE
+performs NAT, checksum update, and L2 rewrite (including PPPoE/VLAN
+decap on WAN) in hardware and punts the ready frame to CPU with crsn
+0x16 (HIT_BIND_FORCE_CPU).
+
+en75_ppe_offload_rx_cpu_xmit() intercepts crsn 0x16 in QDMA RX NAPI and
+hands the frame straight to dev_queue_xmit() on the target Wi-Fi netdev,
+skipping DSA tag parsing, bridge lookup, conntrack, and netfilter.
+
+DSA-specific adaptations vs non-DSA:
+- Resolve meta.ingress_ifindex through VLAN unwrap + en75_flow_get_dsa_port()
+  so wired DSA ingress ports (wan, wan.35, lan1-4) are accepted while Wi-Fi
+  ingress (upload) is cleanly rejected (EN75_DIAG_REPL_REJ_INGRESS).
+- Key the CPU-egress lookup table on (dst_mac, src_mac) instead of
+  src_mac alone, because phy0-ap0 and phy1-ap0 share br-lan's source MAC;
+  roaming a client between 2.4 GHz and 5 GHz updates its ifindex in place.
+- Enabled by default; runtime toggle via
+  /sys/module/econet_eth/parameters/wifi_offload.
+
+--- a/econet_ppe.h
++++ b/econet_ppe.h
+@@ -167,6 +167,10 @@
+ 	EN75_DIAG_REPL_REJ_ODEV,
+ 	EN75_DIAG_REPL_REJ_MAC,
+ 	EN75_DIAG_REPL_REJ_PORTS,
++	EN75_DIAG_REPL_OK_CPU,
++	EN75_DIAG_REPL_REJ_INGRESS,
++	EN75_DIAG_RX_CPU_XMIT,
++	EN75_DIAG_RX_CPU_NOMATCH,
+ 	EN75_DIAG_COUNT,
+ };
+ extern u32 en75_diag[EN75_DIAG_COUNT];
+@@ -256,6 +260,7 @@
+  * @hw_slot - the exact slot the engine will search - so subsequent packets hit.
+  */
+ struct sk_buff;
++bool en75_ppe_offload_rx_cpu_xmit(struct en75_ppe *ppe, struct sk_buff *skb);
+ void en75_ppe_offload_rx_commit(struct en75_ppe *ppe, struct sk_buff *skb,
+ 				u32 hw_slot);
+ 
+
+--- a/econet_ppe_offload.c
++++ b/econet_ppe_offload.c
+@@ -26,11 +26,14 @@
+ #include <linux/debugfs.h>
+ #include <linux/err.h>
+ #include <linux/etherdevice.h>
++#include <linux/if_arp.h>
+ #include <linux/if_ether.h>
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
+ #include <linux/if_vlan.h>
++#include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/netdevice.h>
+ #include <linux/rhashtable.h>
+ #include <linux/seq_file.h>
+ #include <linux/skbuff.h>
+@@ -41,6 +44,68 @@
+ 
+ #include "econet_ppe.h"
+ 
++/*
++ * Wi-Fi (non-GDM egress) offload, the "ExtIf" scheme of the vendor hw_nat:
++ * a flow that enters on a wired GDM/DSA port but leaves on another netdev
++ * (phy0-ap0 / phy1-ap0 Wi-Fi AP) is bound with the CPU as PSE egress port.
++ * The PPE performs NAT and L2 rewrite in hardware, and QDMA RX hands the
++ * frame straight to dev_queue_xmit() on the target Wi-Fi device.
++ * On by default; disable at runtime with:
++ *   echo 0 > /sys/module/econet_eth/parameters/wifi_offload
++ */
++static bool en75_wifi_offload = true;
++module_param_named(wifi_offload, en75_wifi_offload, bool, 0644);
++MODULE_PARM_DESC(wifi_offload, "Offload wired->non-GDM (Wi-Fi) flows to the PPE with CPU egress");
++
++#define EN75_CPU_ODEV_MAX 64
++
++/* Egress device map for CPU-egress flows, keyed by (dst_mac, src_mac) so
++ * multiple AP interfaces bridged under the same br-lan source MAC never
++ * collide. Written under en75_flow_offload_mutex, read locklessly in RX. */
++static struct {
++	int ifindex;
++	u8 dst_mac[ETH_ALEN];
++	u8 src_mac[ETH_ALEN];
++} en75_cpu_odevs[EN75_CPU_ODEV_MAX];
++static int en75_cpu_odev_num;
++
++static void en75_cpu_odev_register(const struct net_device *dev,
++				   const u8 *src_mac, const u8 *dst_mac)
++{
++	int i, n = en75_cpu_odev_num;
++
++	for (i = 0; i < n; i++) {
++		if (ether_addr_equal(en75_cpu_odevs[i].dst_mac, dst_mac) &&
++		    ether_addr_equal(en75_cpu_odevs[i].src_mac, src_mac)) {
++			/* Update in-place if the client roamed across bands. */
++			WRITE_ONCE(en75_cpu_odevs[i].ifindex, dev->ifindex);
++			return;
++		}
++	}
++
++	if (n >= EN75_CPU_ODEV_MAX)
++		return;
++
++	en75_cpu_odevs[n].ifindex = dev->ifindex;
++	ether_addr_copy(en75_cpu_odevs[n].dst_mac, dst_mac);
++	ether_addr_copy(en75_cpu_odevs[n].src_mac, src_mac);
++	smp_wmb();
++	WRITE_ONCE(en75_cpu_odev_num, n + 1);
++}
++
++static int en75_cpu_odev_lookup(const u8 *src_mac, const u8 *dst_mac)
++{
++	int i, n = READ_ONCE(en75_cpu_odev_num);
++
++	smp_rmb();
++	for (i = 0; i < n; i++) {
++		if (ether_addr_equal(en75_cpu_odevs[i].dst_mac, dst_mac) &&
++		    ether_addr_equal(en75_cpu_odevs[i].src_mac, src_mac))
++			return READ_ONCE(en75_cpu_odevs[i].ifindex);
++	}
++	return 0;
++}
++
+ struct en75_flow_data {
+ 	struct ethhdr eth;
+ 
+@@ -360,6 +425,8 @@
+ 	struct en75_flow_tuple keytuple;
+ 	struct net_device *odev = NULL;
+ 	int dsa_port = -ENODEV;
++	int ingress_ifindex = 0;
++	bool to_cpu = false;
+ 	int err = 0;
+ 	int i;
+ 
+@@ -370,6 +437,11 @@
+ 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
+ 		en75_diag[EN75_DIAG_REPL_REJ_BASIC]++;
+ 		return -EOPNOTSUPP;
++	} else {
++		struct flow_match_meta meta;
++
++		flow_rule_match_meta(rule, &meta);
++		ingress_ifindex = meta.key->ingress_ifindex;
+ 	}
+ 
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
+@@ -457,14 +529,48 @@
+ 	 * the wired ports and black-hole the flow. This is what broke
+ 	 * Wi-Fi clients' download while wired stayed at line rate.
+ 	 */
+-	if (odev)
+-		dsa_port = en75_flow_get_dsa_port(&odev);
+-
+-	if (!odev || odev != ppe->ndev) {
++	if (!odev) {
+ 		en75_diag[EN75_DIAG_REPL_REJ_ODEV]++;
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	/* Only packets entering on our wired GDM / DSA conduit pass through
++	 * the PPE. Reject flows arriving from Wi-Fi (upload direction) so we
++	 * do not stage dead entries that will never receive an RX commit hint.
++	 */
++	{
++		struct net_device *idev;
++		bool ingress_ok = false;
++
++		rcu_read_lock();
++		idev = dev_get_by_index_rcu(dev_net(ppe->ndev), ingress_ifindex);
++		if (idev) {
++			while (is_vlan_dev(idev))
++				idev = vlan_dev_real_dev(idev);
++			if (idev == ppe->ndev ||
++			    (en75_flow_get_dsa_port(&idev) >= 0 &&
++			     idev == ppe->ndev))
++				ingress_ok = true;
++		}
++		rcu_read_unlock();
++
++		if (!ingress_ok) {
++			en75_diag[EN75_DIAG_REPL_REJ_INGRESS]++;
++			return -EOPNOTSUPP;
++		}
++	}
++
++	dsa_port = en75_flow_get_dsa_port(&odev);
++	if (odev != ppe->ndev) {
++		if (!READ_ONCE(en75_wifi_offload) ||
++		    (odev->flags & IFF_LOOPBACK) || odev->type != ARPHRD_ETHER ||
++		    data.vlan.num || data.pppoe.num) {
++			en75_diag[EN75_DIAG_REPL_REJ_ODEV]++;
++			return -EOPNOTSUPP;
++		}
++		to_cpu = true;
++	}
++
+ 	if (!is_valid_ether_addr(data.eth.h_source) ||
+ 	    !is_valid_ether_addr(data.eth.h_dest)) {
+ 		en75_diag[EN75_DIAG_REPL_REJ_MAC]++;
+@@ -482,7 +588,8 @@
+ 	 * switch which physical port to use, so a single GDM serves LAN+WAN.
+ 	 * The bound flow is now forwarded entirely in hardware (no CPU). */
+ 	err = en75_foe_entry_prepare(&foe, offload_type, l4proto,
+-				     EN75_PPE_PSE_GDM1_PORT,
++				     to_cpu ? EN75_PPE_PSE_CPU_PORT :
++					      EN75_PPE_PSE_GDM1_PORT,
+ 				     data.eth.h_source, data.eth.h_dest);
+ 	if (err)
+ 		return err;
+@@ -617,6 +724,10 @@
+ 	}
+ 
+ 	en75_diag[keytuple.is_v6 ? EN75_DIAG_REPL_OK6 : EN75_DIAG_REPL_OK4]++;
++	if (to_cpu) {
++		en75_cpu_odev_register(odev, data.eth.h_source, data.eth.h_dest);
++		en75_diag[EN75_DIAG_REPL_OK_CPU]++;
++	}
+ 
+ 	return 0;
+ }
+@@ -808,6 +919,54 @@
+ 	return -1;
+ }
+ 
++bool en75_ppe_offload_rx_cpu_xmit(struct en75_ppe *ppe, struct sk_buff *skb)
++{
++	struct net_device *odev;
++	struct ethhdr *eh;
++	int ifindex;
++
++	if (IS_ERR_OR_NULL(ppe) || !ppe->ndev)
++		return false;
++	if (skb->len < ETH_HLEN)
++		return false;
++
++	eh = (struct ethhdr *)skb->data;
++	if (eh->h_proto != htons(ETH_P_IP) && eh->h_proto != htons(ETH_P_IPV6)) {
++		pr_info_once("econet-eth: cpu_xmit unexpected proto=0x%04x hdr=%*ph\n",
++			     ntohs(eh->h_proto), min_t(int, skb->len, 20), skb->data);
++		en75_diag[EN75_DIAG_RX_CPU_NOMATCH]++;
++		return false;
++	}
++
++	ifindex = en75_cpu_odev_lookup(eh->h_source, eh->h_dest);
++	if (!ifindex || !is_unicast_ether_addr(eh->h_dest) ||
++	    ether_addr_equal(eh->h_dest, ppe->ndev->dev_addr)) {
++		pr_info_once("econet-eth: cpu_xmit nomatch dst=%pM src=%pM ifidx=%d\n",
++			     eh->h_dest, eh->h_source, ifindex);
++		en75_diag[EN75_DIAG_RX_CPU_NOMATCH]++;
++		return false;
++	}
++
++	rcu_read_lock();
++	odev = dev_get_by_index_rcu(dev_net(ppe->ndev), ifindex);
++	if (!odev || !(odev->flags & IFF_UP)) {
++		rcu_read_unlock();
++		en75_diag[EN75_DIAG_RX_CPU_NOMATCH]++;
++		return false;
++	}
++
++	skb->dev = odev;
++	skb->protocol = eh->h_proto;
++	skb_reset_mac_header(skb);
++	skb_set_network_header(skb, ETH_HLEN);
++	skb->ip_summed = CHECKSUM_NONE;	/* PPE already updated checksums */
++	en75_diag[EN75_DIAG_RX_CPU_XMIT]++;
++	dev_queue_xmit(skb);
++	rcu_read_unlock();
++
++	return true;
++}
++
+ void en75_ppe_offload_rx_commit(struct en75_ppe *ppe, struct sk_buff *skb,
+ 				u32 hw_slot)
+ {
+@@ -1045,6 +1204,10 @@
+ 	[EN75_DIAG_REPL_REJ_ODEV] = "repl_rej_odev",
+ 	[EN75_DIAG_REPL_REJ_MAC]  = "repl_rej_mac",
+ 	[EN75_DIAG_REPL_REJ_PORTS] = "repl_rej_ports",
++	[EN75_DIAG_REPL_OK_CPU] = "repl_ok_cpu",
++	[EN75_DIAG_REPL_REJ_INGRESS] = "repl_rej_ingress",
++	[EN75_DIAG_RX_CPU_XMIT] = "rx_cpu_xmit",
++	[EN75_DIAG_RX_CPU_NOMATCH] = "rx_cpu_nomatch",
+ };
+ 
+ static int en75_diag_show(struct seq_file *m, void *v)
+
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -220,6 +220,10 @@
+ 			 * so the offload path can be confirmed on hardware. */
+ 		static bool en75_ppe_hit_logged;
+ 
++		/* CPU-egress (Wi-Fi) flow: already NATed by the PPE. */
++		if (en75_ppe_offload_rx_cpu_xmit(en75_eth_ppe(q->qdma->eth), skb))
++			return;
++
+ 		if (!READ_ONCE(en75_ppe_hit_logged)) {
+ 			WRITE_ONCE(en75_ppe_hit_logged, true);
+ 			pr_info("econet-eth: PPE offload first bound-flow hit at slot %u\n",

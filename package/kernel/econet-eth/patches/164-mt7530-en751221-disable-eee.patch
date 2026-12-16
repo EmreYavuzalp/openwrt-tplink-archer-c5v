@@ -1,0 +1,23 @@
+From: Emre Yavuzalp <emreyavuzalp@gmail.com>
+Subject: mt7530: disable EEE on EN751221 / MCM MT7530 GPHYs
+
+Just like EN7528, the EN751221 MCM MT7530 (ID_EN751221_EXT) GPHYs
+advertise EEE, which causes repeated 1 Gbps link flaps, 1G->100M
+downshifts, and dropped DHCP frames with common Realtek GbE link partners
+(observed live with RTL8153 on Archer C5v).
+
+Leave lpi_capabilities empty for ID_EN751221 and ID_EN751221_EXT as well
+so phylink disables EEE advertisement automatically.
+
+--- a/gsw/mt7530.c
++++ b/gsw/mt7530.c
+@@ -3486,7 +3486,9 @@
+ 	 * phylink disables EEE on these PHYs and refuses to enable it from
+ 	 * userspace.
+ 	 */
+ 	if (priv->id != ID_EN7528 &&
++	    priv->id != ID_EN751221 &&
++	    priv->id != ID_EN751221_EXT &&
+ 	    config->mac_capabilities & (MAC_100FD | MAC_1000FD)) {
+ 		u32 eeecr;
+ 

@@ -1,0 +1,376 @@
+From: Emre Yavuzalp <emreyavuzalp@gmail.com>
+Subject: econet-eth: fix PPE slot ownership, UDP matching, aging stats, and stacked DSA VLANs
+
+Address all five review findings from cjdelisle/econet_eth PR#18:
+
+1. Reject stacked VLAN pushes (data.vlan.num > 1) on DSA egress instead of
+   ORing multiple VIDs into VLAN1.
+2. Compare EN75_FOE_IB1_UDP when matching hardware FOE slots so TCP and UDP
+   flows sharing identical addresses and ports never alias.
+3. Never overwrite an existing live BIND entry on hash-collision fallback
+   (validated under ppe->foe_lock before publishing), and remove the
+   duplicate IPv6 scan in en75_ppe_find_engine_slot().
+4. Reconcile hardware-aged COMMITTED flows back to PENDING under foe_lock,
+   and verify slot ownership before clearing on FLOW_CLS_DESTROY so a reused
+   slot belonging to another flow is never clobbered.
+5. Derive FLOW_CLS_STATS lastused from the hardware BIND_TIMESTAMP field
+   instead of unconditionally refreshing jiffies, allowing idle and unbound
+   flows to expire cleanly.
+
+--- a/econet_ppe_offload.c
++++ b/econet_ppe_offload.c
+@@ -429,6 +429,8 @@
+ 	u32 hash;			/* slot, valid once COMMITTED */
+ 	int state;
+ 	unsigned long last_scan;	/* jiffies of last engine-slot scan */
++	unsigned long last_used;	/* jiffies of last observed hw activity */
++	u16 last_ts;			/* last observed FOE BIND_TIMESTAMP */
+ };
+ 
+ static const struct rhashtable_params en75_flow_ht_params = {
+@@ -930,6 +932,11 @@
+ 			return err;
+ 	}
+ 
++	if (dsa_port >= 0 && data.vlan.num > 1) {
++		en75_diag[EN75_DIAG_REPL_REJ_ACT]++;
++		return -EOPNOTSUPP;
++	}
++
+ 	if (dsa_port >= 0) {
+ 		en75_foe_entry_set_dsa(&foe, dsa_port);
+ 		/* Matches mainline mtk_flow_set_output_device(): dest_port
+@@ -960,6 +967,7 @@
+ 	entry->foe = foe;
+ 	entry->hash = ~0u;
+ 	entry->state = EN75_FLOW_PENDING;
++	entry->last_used = jiffies;
+ 	/* Let the first RX bind hint scan immediately. kzalloc leaves last_scan
+ 	 * = 0, but jiffies starts at INITIAL_JIFFIES (-300*HZ), so a zero reads
+ 	 * as "scanned ~300s in the future" and the backoff check suppresses every
+@@ -1000,69 +1008,12 @@
+ 	return 0;
+ }
+ 
+-static int
+-en75_ppe_offload_destroy(struct en75_ppe *ppe, struct flow_cls_offload *f)
+-{
+-	struct en75_flow_entry *entry;
+-	unsigned long flags;
+-
+-	entry = rhashtable_lookup(&ppe->flow_table, &f->cookie,
+-				  en75_flow_ht_params);
+-	if (!entry)
+-		return -ENOENT;
+-
+-	rhashtable_remove_fast(&ppe->tuple_table, &entry->tuple_node,
+-			       en75_tuple_ht_params);
+-	rhashtable_remove_fast(&ppe->flow_table, &entry->node,
+-			       en75_flow_ht_params);
+-
+-	/* Serialise the slot teardown and the DEAD transition against a
+-	 * concurrent RX-hint commit of the same entry.
+-	 */
+-	spin_lock_irqsave(&ppe->foe_lock, flags);
+-	if (entry->state == EN75_FLOW_COMMITTED)
+-		__en75_ppe_foe_clear(ppe, entry->hash);
+-	entry->state = EN75_FLOW_DEAD;
+-	spin_unlock_irqrestore(&ppe->foe_lock, flags);
+-
+-	kfree_rcu(entry, rcu);
+-
+-	return 0;
+-}
+-
+-static int
+-en75_ppe_offload_stats(struct en75_ppe *ppe, struct flow_cls_offload *f)
+-{
+-	struct en75_flow_entry *entry;
+-
+-	entry = rhashtable_lookup(&ppe->flow_table, &f->cookie,
+-				  en75_flow_ht_params);
+-	if (!entry)
+-		return -ENOENT;
+-
+-	/* Hardware accounting is not wired up yet (milestone 2b-4); report the
+-	 * flow as freshly used so the software flowtable does not reap it. The
+-	 * flow is still torn down via FLOW_CLS_DESTROY when conntrack expires.
+-	 */
+-	f->stats.lastused = jiffies;
+-
+-	return 0;
+-}
+-
+-/*
+- * Find the slot where the engine auto-learned (FORWARD_BUILD) an UNBIND entry
+- * for this flow. The descriptor-reported hash is not the engine's real search
+- * slot on this SoC, so committing there never hits; the engine keeps its own
+- * UNBIND entry at the true hash slot and asks us to bind it (crsn 0x0e/0x0f).
+- * Scan for that entry by matching the ingress tuple, and bind it in place.
+- * @want is host byte order; the live table is little-endian.
+- */
+-/* True if the UNBIND entry the engine learned at slot @i matches @want. */
+ /* Min jiffies between engine-slot scans for one still-unbound flow. */
+ #define EN75_PPE_SCAN_BACKOFF (HZ / 10)
+ 
+-static bool en75_ppe_slot_matches(struct en75_ppe *ppe, u32 i,
+-				  const struct en75_foe_entry *want)
++static bool en75_ppe_slot_matches_state(struct en75_ppe *ppe, u32 i,
++					const struct en75_foe_entry *want,
++					u32 expected_state)
+ {
+ 	u32 type = FIELD_GET(EN75_FOE_IB1_PACKET_TYPE, want->ib1);
+ 	u32 ib1;
+@@ -1071,10 +1022,12 @@
+ 		return false;
+ 
+ 	ib1 = le32_to_cpu(READ_ONCE(ppe->foe[i].ib1));
+-	if (FIELD_GET(EN75_FOE_IB1_STATE, ib1) != EN75_FOE_STATE_UNBIND)
++	if (FIELD_GET(EN75_FOE_IB1_STATE, ib1) != expected_state)
+ 		return false;
+ 	if (FIELD_GET(EN75_FOE_IB1_PACKET_TYPE, ib1) != type)
+ 		return false;
++	if ((ib1 & EN75_FOE_IB1_UDP) != (want->ib1 & EN75_FOE_IB1_UDP))
++		return false;
+ 
+ 	if (type == EN75_PPE_PKT_TYPE_IPV4_HNAPT ||
+ 	    type == EN75_PPE_PKT_TYPE_IPV4_ROUTE) {
+@@ -1103,6 +1056,102 @@
+ 	return false;
+ }
+ 
++static bool en75_ppe_slot_matches(struct en75_ppe *ppe, u32 i,
++				  const struct en75_foe_entry *want)
++{
++	return en75_ppe_slot_matches_state(ppe, i, want, EN75_FOE_STATE_UNBIND);
++}
++
++static bool en75_ppe_slot_owned(struct en75_ppe *ppe, u32 i,
++				const struct en75_foe_entry *want)
++{
++	return en75_ppe_slot_matches_state(ppe, i, want, EN75_FOE_STATE_BIND);
++}
++
++static bool en75_ppe_slot_is_free(struct en75_ppe *ppe, u32 i)
++{
++	u32 ib1;
++
++	if (i >= EN75_PPE_ENTRIES)
++		return false;
++
++	ib1 = le32_to_cpu(READ_ONCE(ppe->foe[i].ib1));
++	return FIELD_GET(EN75_FOE_IB1_STATE, ib1) != EN75_FOE_STATE_BIND;
++}
++
++static int
++en75_ppe_offload_destroy(struct en75_ppe *ppe, struct flow_cls_offload *f)
++{
++	struct en75_flow_entry *entry;
++	unsigned long flags;
++
++	entry = rhashtable_lookup(&ppe->flow_table, &f->cookie,
++				  en75_flow_ht_params);
++	if (!entry)
++		return -ENOENT;
++
++	rhashtable_remove_fast(&ppe->tuple_table, &entry->tuple_node,
++			       en75_tuple_ht_params);
++	rhashtable_remove_fast(&ppe->flow_table, &entry->node,
++			       en75_flow_ht_params);
++
++	/*
++	 * Serialise the slot teardown and the DEAD transition against a
++	 * concurrent RX-hint commit, and only clear the hardware slot if it
++	 * still belongs to this flow (it may have aged out and been reused).
++	 */
++	spin_lock_irqsave(&ppe->foe_lock, flags);
++	if (entry->state == EN75_FLOW_COMMITTED &&
++	    en75_ppe_slot_owned(ppe, entry->hash, &entry->foe))
++		__en75_ppe_foe_clear(ppe, entry->hash);
++	entry->state = EN75_FLOW_DEAD;
++	spin_unlock_irqrestore(&ppe->foe_lock, flags);
++
++	kfree_rcu(entry, rcu);
++
++	return 0;
++}
++
++static int
++en75_ppe_offload_stats(struct en75_ppe *ppe, struct flow_cls_offload *f)
++{
++	struct en75_flow_entry *entry;
++	unsigned long flags;
++	unsigned long last_used;
++
++	entry = rhashtable_lookup(&ppe->flow_table, &f->cookie,
++				  en75_flow_ht_params);
++	if (!entry)
++		return -ENOENT;
++
++	/*
++	 * Derive flow activity from the hardware FOE BIND_TIMESTAMP field
++	 * updated on each bound-entry hit. Reconcile aged-out slots back to
++	 * PENDING and let inactive or never-bound flows expire naturally.
++	 */
++	spin_lock_irqsave(&ppe->foe_lock, flags);
++	if (entry->state == EN75_FLOW_COMMITTED) {
++		if (en75_ppe_slot_owned(ppe, entry->hash, &entry->foe)) {
++			u32 ib1 = le32_to_cpu(READ_ONCE(ppe->foe[entry->hash].ib1));
++			u16 ts = ib1 & EN75_FOE_IB1_BIND_TIMESTAMP;
++
++			if (ts != entry->last_ts) {
++				entry->last_ts = ts;
++				entry->last_used = jiffies;
++			}
++		} else {
++			entry->state = EN75_FLOW_PENDING;
++			entry->hash = ~0u;
++		}
++	}
++	last_used = entry->last_used;
++	spin_unlock_irqrestore(&ppe->foe_lock, flags);
++
++	f->stats.lastused = last_used;
++
++	return 0;
++}
++
+ /*
+  * The slot the engine actually searches. The RX descriptor's ppe_entry field
+  * reports the matching FOE entry scaled by 80/32 = 2.5 (the engine counts in
+@@ -1171,19 +1220,10 @@
+ 	if (type == EN75_PPE_PKT_TYPE_IPV4_HNAPT ||
+ 	    type == EN75_PPE_PKT_TYPE_IPV4_ROUTE) {
+ 		i = en75_ppe_ipv4_hash_slot(want);
+-		return (i < EN75_PPE_ENTRIES) ? (int)i : -1;
++		if (en75_ppe_slot_is_free(ppe, i))
++			return (int)i;
+ 	}
+ 
+-	/* IPv6 uses a different hash; fall back to the descriptor-scaled
+-	 * candidate plus a scan for the engine's learned UNBIND. */
+-	cand = (hw_slot + (hw_slot % 5) * EN75_PPE_ENTRIES) * 2 / 5;
+-	if (en75_ppe_slot_matches(ppe, cand, want))
+-		return cand;
+-
+-	for (i = 0; i < EN75_PPE_ENTRIES; i++)
+-		if (en75_ppe_slot_matches(ppe, i, want))
+-			return i;
+-
+ 	return -1;
+ }
+ 
+@@ -1330,70 +1370,60 @@
+ 	if (!entry) {
+ 		en75_diag[key.is_v6 ? EN75_DIAG_RXC_NOLK6 :
+ 				      EN75_DIAG_RXC_NOLK4]++;
+-	} else if (READ_ONCE(entry->state) != EN75_FLOW_PENDING) {
+-		/* If hardware signals HIT_UNBIND_RATE_REACHED (0x0f) for a
+-		 * flow we think is already COMMITTED (aged out or initially
+-		 * placed at a non-matching hash slot), re-bind at the exact
+-		 * O(1) UNBIND slot the engine just reported. */
+-		if (crsn == 0x0f &&
+-		    READ_ONCE(entry->state) == EN75_FLOW_COMMITTED &&
+-		    !time_before(jiffies,
+-				 READ_ONCE(entry->last_scan) + EN75_PPE_SCAN_BACKOFF)) {
+-			u32 cand = (hw_slot + (hw_slot % 5) * EN75_PPE_ENTRIES) * 2 / 5;
++	} else {
++		/*
++		 * If a previously COMMITTED flow aged out in hardware (its slot
++		 * is no longer owned by us), reconcile it back to PENDING under
++		 * foe_lock so the normal commit path rebinds it cleanly.
++		 */
++		if (READ_ONCE(entry->state) == EN75_FLOW_COMMITTED &&
++		    !en75_ppe_slot_owned(ppe, READ_ONCE(entry->hash), &entry->foe)) {
++			spin_lock_irqsave(&ppe->foe_lock, flags);
++			if (entry->state == EN75_FLOW_COMMITTED &&
++			    !en75_ppe_slot_owned(ppe, entry->hash, &entry->foe)) {
++				entry->state = EN75_FLOW_PENDING;
++				entry->hash = ~0u;
++			}
++			spin_unlock_irqrestore(&ppe->foe_lock, flags);
++		}
++
++		if (READ_ONCE(entry->state) != EN75_FLOW_PENDING) {
++			en75_diag[EN75_DIAG_RXC_NOTPEND]++;
++		} else if (time_before(jiffies,
++				       READ_ONCE(entry->last_scan) + EN75_PPE_SCAN_BACKOFF)) {
++			en75_diag[EN75_DIAG_RXC_BACKOFF]++;
++		} else {
++			int slot;
+ 
+ 			WRITE_ONCE(entry->last_scan, jiffies);
+-			if (en75_ppe_slot_matches(ppe, cand, &entry->foe)) {
++
++			slot = en75_ppe_find_engine_slot(ppe, &entry->foe, hw_slot);
++			if (slot < 0) {
++				en75_diag[key.is_v6 ? EN75_DIAG_RXC_NOSLOT6 :
++						      EN75_DIAG_RXC_NOSLOT4]++;
++			} else {
+ 				spin_lock_irqsave(&ppe->foe_lock, flags);
+-				if (entry->state == EN75_FLOW_COMMITTED &&
+-				    en75_ppe_slot_matches(ppe, cand, &entry->foe)) {
++				if (entry->state == EN75_FLOW_PENDING &&
++				    en75_ppe_slot_is_free(ppe, slot)) {
+ 					struct en75_foe_entry e = entry->foe;
++					u16 ts = en75_ppe_timestamp(ppe);
+ 
+-					e.ib1 &= ~(EN75_FOE_IB1_STATE | EN75_FOE_IB1_BIND_TIMESTAMP);
+-					e.ib1 |= FIELD_PREP(EN75_FOE_IB1_STATE, EN75_FOE_STATE_BIND);
+-					e.ib1 |= en75_ppe_timestamp(ppe);
+-					__en75_ppe_foe_commit(ppe, cand, &e);
+-					entry->hash = cand;
++					e.ib1 &= ~(EN75_FOE_IB1_STATE |
++						   EN75_FOE_IB1_BIND_TIMESTAMP);
++					e.ib1 |= FIELD_PREP(EN75_FOE_IB1_STATE,
++							    EN75_FOE_STATE_BIND);
++					e.ib1 |= ts;
++					__en75_ppe_foe_commit(ppe, slot, &e);
++					entry->hash = slot;
++					entry->state = EN75_FLOW_COMMITTED;
++					entry->last_ts = ts;
++					entry->last_used = jiffies;
+ 					en75_diag[key.is_v6 ? EN75_DIAG_RXC_BOUND6 :
+ 							      EN75_DIAG_RXC_BOUND4]++;
+ 				}
+ 				spin_unlock_irqrestore(&ppe->foe_lock, flags);
+-				rcu_read_unlock();
+-				return;
+ 			}
+ 		}
+-		en75_diag[EN75_DIAG_RXC_NOTPEND]++;
+-	} else if (time_before(jiffies,
+-			       READ_ONCE(entry->last_scan) + EN75_PPE_SCAN_BACKOFF)) {
+-		en75_diag[EN75_DIAG_RXC_BACKOFF]++;
+-	} else {
+-		int slot;
+-
+-		WRITE_ONCE(entry->last_scan, jiffies);
+-
+-		/* Resolve the slot the engine searches for this flow (O(1) from
+-		 * the descriptor; full scan only as a fallback). The commit below
+-		 * re-checks the state under the lock, so a racy read only risks a
+-		 * retry. */
+-		slot = en75_ppe_find_engine_slot(ppe, &entry->foe, hw_slot);
+-		if (slot < 0) {
+-			en75_diag[key.is_v6 ? EN75_DIAG_RXC_NOSLOT6 :
+-					      EN75_DIAG_RXC_NOSLOT4]++;
+-		} else {
+-			spin_lock_irqsave(&ppe->foe_lock, flags);
+-			if (entry->state == EN75_FLOW_PENDING) {
+-				struct en75_foe_entry e = entry->foe;
+-
+-				e.ib1 &= ~(EN75_FOE_IB1_STATE | EN75_FOE_IB1_BIND_TIMESTAMP);
+-				e.ib1 |= FIELD_PREP(EN75_FOE_IB1_STATE, EN75_FOE_STATE_BIND);
+-				e.ib1 |= en75_ppe_timestamp(ppe);
+-				__en75_ppe_foe_commit(ppe, slot, &e);
+-				entry->hash = slot;
+-				entry->state = EN75_FLOW_COMMITTED;
+-				en75_diag[key.is_v6 ? EN75_DIAG_RXC_BOUND6 :
+-						      EN75_DIAG_RXC_BOUND4]++;
+-			}
+-			spin_unlock_irqrestore(&ppe->foe_lock, flags);
+-		}
+ 	}
+ 	rcu_read_unlock();
+ }

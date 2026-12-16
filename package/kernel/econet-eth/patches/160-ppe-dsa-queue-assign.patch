@@ -1,0 +1,84 @@
+From: Emre Yavuzalp <emreyavuzalp@gmail.com>
+Subject: econet-eth: DSA flow offload: assign the PPE output queue
+
+en75_foe_entry_set_dsa() (158) writes the special-tag destination port
+into the L2 rewrite but never told the engine which hardware queue the
+frame should leave on. Per mainline mtk_flow_set_output_device(),
+ib2's DEST_PORT field only routes a bound flow to a GDM/CPU forwarding
+port -- for a DSA egress it's the switch's own queue-demux, keyed off
+ib2's QID field, that picks the actual physical port, with mainline's
+convention being queue = 3 + dsa_port.
+
+Without this the previous attempt saw every packet rejected at crsn
+0x07 (NO_FLOW_IS_ASSIGNED) with FOE bind always at 0 -- the entry had
+a valid DSA tag but nothing telling the hardware where to actually
+send it. Add en75_foe_entry_set_queue() (mirrors mainline's
+mtk_foe_entry_set_queue(): sets QID and the PSE_QOS enable bit
+together, since QID is only honoured when PSE_QOS is set) and call it
+right after en75_foe_entry_set_dsa() with the same mainline-derived
+offset.
+
+Experimental: not yet verified on hardware. Earlier register-poking at
+this problem (poking CDM_STAG_EN/stag_en directly) froze the router
+and needed a power cycle -- this patch does not touch those registers
+at all, it only fills in FOE entry fields the same way mainline does
+for its own, working hardware, which should carry none of that risk.
+
+--- a/econet_foe.h
++++ b/econet_foe.h
+@@ -198,6 +198,7 @@
+ int en75_foe_entry_prepare(struct en75_foe_entry *entry, int type, int l4proto,
+ 			   u8 pse_port, const u8 *src_mac, const u8 *dest_mac);
+ int en75_foe_entry_set_pse_port(struct en75_foe_entry *entry, u8 port);
++int en75_foe_entry_set_queue(struct en75_foe_entry *entry, u8 queue);
+ int en75_foe_entry_set_ipv4_tuple(struct en75_foe_entry *entry, bool egress,
+ 				  __be32 src_addr, __be16 src_port,
+ 				  __be32 dest_addr, __be16 dest_port);
+--- a/econet_foe.c
++++ b/econet_foe.c
+@@ -145,6 +145,27 @@
+ }
+ 
+ /**
++ * en75_foe_entry_set_queue() - pick the hardware queue an egress frame uses.
++ *
++ * Mirrors mainline mtk_foe_entry_set_queue(): sets ib2's QID field and the
++ * PSE_QOS enable bit together, so the queue actually takes effect. For a
++ * DSA-bound entry (see en75_foe_entry_set_dsa()) this is how the physical
++ * switch port is actually selected -- the DEST_PORT field alone only picks
++ * which GDM/CPU port a flow is handed to, not which switch port it leaves
++ * on; mainline's DSA path always calls this with queue = 3 + dsa_port.
++ */
++int en75_foe_entry_set_queue(struct en75_foe_entry *entry, u8 queue)
++{
++	u32 *ib2 = en75_foe_entry_ib2(entry);
++
++	*ib2 &= ~EN75_FOE_IB2_QID;
++	*ib2 |= FIELD_PREP(EN75_FOE_IB2_QID, queue);
++	*ib2 |= EN75_FOE_IB2_PSE_QOS;
++
++	return 0;
++}
++
++/**
+  * en75_foe_entry_set_ipv4_tuple() - set one side of an IPv4 flow's L3 tuple.
+  * @egress: false for the original (match) tuple, true for the NAT'd (rewrite)
+  *          tuple. The rewrite tuple only exists for HNAPT entries.
+--- a/econet_ppe_offload.c
++++ b/econet_ppe_offload.c
+@@ -557,8 +557,14 @@
+ 			return err;
+ 	}
+ 
+-	if (dsa_port >= 0)
++	if (dsa_port >= 0) {
+ 		en75_foe_entry_set_dsa(&foe, dsa_port);
++		/* Matches mainline mtk_flow_set_output_device(): dest_port
++		 * alone only hands the flow to GDM1's forwarding engine, the
++		 * switch's own queue-demux is what actually picks the
++		 * physical port, keyed off this fixed dsa_port offset. */
++		en75_foe_entry_set_queue(&foe, 3 + dsa_port);
++	}
+ 
+ 	for (i = 0; i < data.vlan.num; i++)
+ 		en75_foe_entry_set_vlan(&foe, data.vlan.vlans[i].id);
