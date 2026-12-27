@@ -449,6 +449,14 @@
 		clock-frequency = <1843200>;
 	};
 
+	watchdog: watchdog@1fbf0100 {
+		compatible = "econet,en751221-wdt", "airoha,en7581-wdt";
+		reg = <0x1fbf0100 0x3c>;
+		clocks = <&scuclk EN751221_CLK_BUS>;
+		clock-names = "bus";
+		status = "disabled";
+	};
+
 	gpio0: gpio@1fbf0200 {
 		compatible = "airoha,en7523-gpio";
 		reg = <0x1fbf0204 0x4>,
