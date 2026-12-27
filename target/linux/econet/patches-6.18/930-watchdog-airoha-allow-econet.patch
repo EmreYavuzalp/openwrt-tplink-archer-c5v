@@ -1,0 +1,16 @@
+Subject: watchdog: airoha: allow building for EcoNet MIPS SoCs
+
+EcoNet EN751221 has the same timer/watchdog block as Airoha EN7581, also
+clocked at half the bus rate, so the existing driver works unmodified.
+
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -422,7 +422,7 @@
+ 
+ config AIROHA_WATCHDOG
+ 	tristate "Airoha EN7581 Watchdog"
+-	depends on ARCH_AIROHA || COMPILE_TEST
++	depends on ARCH_AIROHA || ECONET || COMPILE_TEST
+ 	select WATCHDOG_CORE
+ 	help
+ 	  Watchdog timer embedded into Airoha SoC. This will reboot your

@@ -301,3 +301,7 @@
 		};
 	};
 };
+
+&watchdog {
+	status = "okay";
+};
